@@ -73,8 +73,8 @@ class BotForegroundService : Service() {
     private var lastAdActionTimeMs = 0L
 
     private val speedLabels = arrayOf("0.5x", "1x", "2x")
-    private val speedDelaysMs = longArrayOf(950L, 520L, 260L)
-    private val dragDurationsMs = longArrayOf(300L, 210L, 140L)
+    private val speedDelaysMs = longArrayOf(1100L, 680L, 400L)
+    private val dragDurationsMs = longArrayOf(340L, 260L, 190L)
 
     override fun onCreate() {
         super.onCreate()

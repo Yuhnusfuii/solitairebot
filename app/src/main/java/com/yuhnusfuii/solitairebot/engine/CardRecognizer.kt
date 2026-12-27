@@ -163,21 +163,18 @@ class CardRecognizer {
     ): TableauColumn {
         val left = baseRect.left.toInt().coerceIn(0, bitmap.width - 1)
         val right = baseRect.right.toInt().coerceIn(0, bitmap.width - 1)
+        val cw = (right - left).coerceAtLeast(1)
         val top = baseRect.top.toInt().coerceIn(0, bitmap.height - 1)
-        val scanBottom = (screenH * 0.84f).toInt().coerceIn(top + 10, bitmap.height - 1)
-        val probeLeft = (left + (right - left) * 0.08f).toInt().coerceIn(left, right)
-        val probeRight = (right - (right - left) * 0.08f).toInt().coerceIn(probeLeft, right)
+        val scanBottom = (screenH * 0.86f).toInt().coerceIn(top + 10, bitmap.height - 1)
+        val probeLeft = (left + cw * 0.12f).toInt().coerceIn(left, right)
+        val probeRight = (right - cw * 0.12f).toInt().coerceIn(probeLeft, right)
 
-        // Step 1: scan down to find white face segments and purple back segments
-        val faceStarts = mutableListOf<Int>()
+        // Step 1: Count distinct purple face-down card bands from tableau top down to first real face-up card
         var hiddenBands = 0
-        var prevFace = false
         var prevPurple = false
         var purpleRun = 0
-        var nonFaceRun = 0
-
-        val step = 2
-        val yWhiteTopList = mutableListOf<Int>()
+        var firstFaceTop = -1
+        var whiteRunAfterPurple = 0
 
         var y = top
         while (y < scanBottom) {
@@ -192,70 +189,113 @@ class CardRecognizer {
                 total++
                 x += 4
             }
-            val whiteRatio = if (total > 0) whiteCount.toFloat() / total else 0f
             val purpleRatio = if (total > 0) purpleCount.toFloat() / total else 0f
+            val whiteRatio = if (total > 0) whiteCount.toFloat() / total else 0f
 
-            val isFaceRow = whiteRatio > 0.55f
-            val isPurpleRow = purpleRatio > 0.45f
-
-            if (isPurpleRow) {
-                purpleRun += step
-                if (!prevPurple && purpleRun >= 6) {
+            if (purpleRatio > 0.45f) {
+                purpleRun += 2
+                whiteRunAfterPurple = 0
+                if (!prevPurple && purpleRun >= 8) {
                     hiddenBands++
                     prevPurple = true
                 }
             } else {
                 purpleRun = 0
                 prevPurple = false
-            }
-
-            if (isFaceRow) {
-                if (!prevFace || nonFaceRun >= 4) {
-                    // Check if this is truly a new card header (enough distance from previous card)
-                    if (yWhiteTopList.isEmpty() || (y - yWhiteTopList.last()) >= (cardHeight * 0.16f).toInt()) {
-                        yWhiteTopList.add(y)
+                if (whiteRatio > 0.55f) {
+                    whiteRunAfterPurple += 2
+                    // A real face-up card has a tall white face band (NOT a 4px border between purple backs)
+                    if (whiteRunAfterPurple >= 18) {
+                        firstFaceTop = y - whiteRunAfterPurple + 2
+                        break
                     }
-                }
-                prevFace = true
-                nonFaceRun = 0
-            } else {
-                nonFaceRun += step
-                if (nonFaceRun >= 6) {
-                    prevFace = false
+                } else {
+                    whiteRunAfterPurple = 0
                 }
             }
-            y += step
+            y += 2
         }
 
-        if (yWhiteTopList.isEmpty()) {
+        if (firstFaceTop < 0) {
             return TableauColumn(colIndex, hiddenBands, emptyList(), baseRect)
         }
 
-        // For each card face top found, determine its bottom and recognize rank+suit
-        val detectedCards = mutableListOf<DetectedCard>()
-        val lastTop = yWhiteTopList.last()
-        var actualBottom = lastTop + cardHeight.toInt()
-        // Walk down from lastTop + 40 to find bottom edge of last white card
-        var yb = (lastTop + (cardHeight * 0.55f).toInt()).coerceAtMost(scanBottom)
-        var lastGoodY = yb
-        while (yb < (lastTop + (cardHeight * 1.15f).toInt()).coerceAtMost(scanBottom)) {
-            val p = bitmap.getPixel(probeLeft, yb)
-            if (isCardFace(p)) {
-                lastGoodY = yb
-            } else if (isGreenFelt(p) && yb - lastGoodY > 6) {
-                break
+        // Step 2: Walk downward from firstFaceTop to find the real bottom edge of the column
+        // (green felt below the last card)
+        var colBottom = (firstFaceTop + cardHeight.toInt()).coerceAtMost(scanBottom)
+        var lastWhiteY = firstFaceTop
+        var greenRun = 0
+        var ys = firstFaceTop
+        while (ys < scanBottom) {
+            var greenCount = 0
+            var whiteCount = 0
+            var total = 0
+            var x = probeLeft
+            while (x <= probeRight) {
+                val p = bitmap.getPixel(x, ys)
+                if (isGreenFelt(p)) greenCount++
+                else if (isCardFace(p)) whiteCount++
+                total++
+                x += 4
             }
-            yb += 2
-        }
-        actualBottom = max(lastGoodY, lastTop + (cardHeight * 0.7f).toInt())
-
-        for (i in yWhiteTopList.indices) {
-            val cardTop = yWhiteTopList[i].toFloat()
-            val isBottomCard = (i == yWhiteTopList.lastIndex)
-            val cardBottom = if (isBottomCard) {
-                actualBottom.toFloat()
+            if (total > 0 && whiteCount.toFloat() / total > 0.40f) {
+                lastWhiteY = ys
+                greenRun = 0
+            } else if (total > 0 && greenCount.toFloat() / total > 0.70f) {
+                greenRun += 2
+                if (greenRun >= 10) {
+                    colBottom = max(lastWhiteY, firstFaceTop + (cardHeight * 0.65f).toInt())
+                    break
+                }
             } else {
-                yWhiteTopList[i + 1].toFloat()
+                greenRun = 0
+            }
+            ys += 2
+        }
+
+        // Step 3: Find EVERY real card top Y inside [firstFaceTop .. colBottom]
+        // A real card header ALWAYS has:
+        //   - A thin non-white rounded top border/shadow OR starts at firstFaceTop
+        //   - A valid mini-rank ink cluster on the top-left (x: 0.04..0.34*cw)
+        //   - A valid mini-suit ink cluster on the top-right (x: 0.64..0.96*cw)
+        //   - BOTH same color (both red or both black)
+        val minCardPitch = max(24, (cw * 0.30f).toInt())
+        val cardTops = mutableListOf<Int>()
+        cardTops.add(firstFaceTop)
+
+        var scanY = firstFaceTop + minCardPitch
+        val maxNextCardTop = colBottom - (cardHeight * 0.55f).toInt()
+        while (scanY <= maxNextCardTop) {
+            if (hasDualHeaderInk(bitmap, left, scanY, cw)) {
+                // Refine upward slightly to catch the top of the card face
+                var refined = scanY
+                var ry = scanY
+                while (ry > max(firstFaceTop + minCardPitch / 2, scanY - 12)) {
+                    val pLeft = bitmap.getPixel(probeLeft, ry)
+                    if (!isCardFace(pLeft)) {
+                        refined = ry + 1
+                        break
+                    }
+                    ry--
+                }
+                if (refined - cardTops.last() >= minCardPitch) {
+                    cardTops.add(refined)
+                    scanY = refined + minCardPitch
+                    continue
+                }
+            }
+            scanY += 4
+        }
+
+        // Step 4: Recognize each card in cardTops
+        val detectedCards = mutableListOf<DetectedCard>()
+        for (i in cardTops.indices) {
+            val cardTop = cardTops[i].toFloat()
+            val isBottomCard = (i == cardTops.lastIndex)
+            val cardBottom = if (isBottomCard) {
+                colBottom.toFloat()
+            } else {
+                cardTops[i + 1].toFloat()
             }
             val rect = PileRect(baseRect.left, cardTop, baseRect.right, cardBottom)
             val card = recognizeCardInRect(bitmap, rect, useHeaderOnly = !isBottomCard)
@@ -270,6 +310,49 @@ class CardRecognizer {
             cards = detectedCards,
             emptyRect = baseRect
         )
+    }
+
+    /**
+     * Checks if a horizontal header band starting at [topY] contains BOTH a mini-rank
+     * on the left (0.04..0.34*cw) AND a mini-suit on the right (0.64..0.96*cw) of the SAME color.
+     * Rejects bottom halves of cards (below big center digits) and purple card borders.
+     */
+    private fun hasDualHeaderInk(bitmap: Bitmap, left: Int, topY: Int, cw: Int): Boolean {
+        val hBand = (cw * 0.30f).toInt().coerceAtLeast(20)
+        val y0 = (topY + 4).coerceIn(0, bitmap.height - 1)
+        val y1 = (topY + hBand).coerceIn(y0, bitmap.height - 1)
+
+        var lRed = 0; var lBlack = 0
+        var rRed = 0; var rBlack = 0
+        val lx0 = (left + cw * 0.04f).toInt().coerceIn(0, bitmap.width - 1)
+        val lx1 = (left + cw * 0.34f).toInt().coerceIn(lx0, bitmap.width - 1)
+        val rx0 = (left + cw * 0.64f).toInt().coerceIn(0, bitmap.width - 1)
+        val rx1 = (left + cw * 0.96f).toInt().coerceIn(rx0, bitmap.width - 1)
+
+        var y = y0
+        while (y <= y1) {
+            var x = lx0
+            while (x <= lx1) {
+                val p = bitmap.getPixel(x, y)
+                if (isRedInk(p)) lRed++ else if (isBlackInk(p)) lBlack++
+                x += 2
+            }
+            x = rx0
+            while (x <= rx1) {
+                val p = bitmap.getPixel(x, y)
+                if (isRedInk(p)) rRed++ else if (isBlackInk(p)) rBlack++
+                x += 2
+            }
+            y += 2
+        }
+
+        // Also reject if the top edge itself is purple (still in face-down stack)
+        val midX = (left + cw / 2).coerceIn(0, bitmap.width - 1)
+        if (isPurpleBack(bitmap.getPixel(midX, y0))) return false
+
+        val bothRed = lRed >= 6 && rRed >= 6 && lRed > lBlack * 2 && rRed > rBlack * 2
+        val bothBlack = lBlack >= 6 && rBlack >= 6 && lBlack > lRed * 2 && rBlack > rRed * 2
+        return bothRed || bothBlack
     }
 
     private fun recognizeCardInRect(
@@ -321,10 +404,10 @@ class CardRecognizer {
         val isRed = redPx > blackPx
 
         // Detect Suit from top-right corner of card header (matches this game's layout cleanly)
-        val suitLeft = left + (cw * 0.58f).toInt()
-        val suitRight = right - (cw * 0.04f).toInt()
+        val suitLeft = left + (cw * 0.64f).toInt()
+        val suitRight = right - (cw * 0.03f).toInt()
         val suitTop = top + 3
-        val suitBottom = min(bottom - 2, top + (cw * 0.32f).toInt())
+        val suitBottom = min(bottom - 2, top + (cw * 0.34f).toInt())
         val suit = classifySuit(bitmap, suitLeft, suitTop, suitRight, suitBottom, isRed)
 
         // Detect Rank:
@@ -333,12 +416,12 @@ class CardRecognizer {
         val (rank, conf) = if (!useHeaderOnly && ch > cw * 0.85f) {
             val rLeft = left + (cw * 0.14f).toInt()
             val rRight = right - (cw * 0.10f).toInt()
-            val rTop = top + (ch * 0.27f).toInt()
-            val rBottom = bottom - (ch * 0.12f).toInt()
+            val rTop = top + (ch * 0.25f).toInt()
+            val rBottom = bottom - (ch * 0.18f).toInt()
             classifyRank(bitmap, rLeft, rTop, rRight, rBottom, isRed)
         } else {
-            val rLeft = left + (cw * 0.03f).toInt()
-            val rRight = left + (cw * 0.56f).toInt()
+            val rLeft = left + (cw * 0.04f).toInt()
+            val rRight = left + (cw * 0.38f).toInt()
             val rTop = top + 2
             val rBottom = min(bottom - 1, top + (cw * 0.34f).toInt())
             classifyRank(bitmap, rLeft, rTop, rRight, rBottom, isRed)
