@@ -29,6 +29,10 @@ class SolitaireAccessibilityService : AccessibilityService() {
         super.onDestroy()
     }
 
+    fun performBack(): Boolean {
+        return performGlobalAction(GLOBAL_ACTION_BACK)
+    }
+
     suspend fun performTap(x: Float, y: Float, durationMs: Long = 65L): Boolean {
         val path = Path().apply { moveTo(x, y) }
         val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs)

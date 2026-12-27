@@ -31,6 +31,7 @@ import android.widget.Button
 import android.widget.TextView
 import androidx.core.app.NotificationCompat
 import com.yuhnusfuii.solitairebot.R
+import com.yuhnusfuii.solitairebot.engine.AdDetector
 import com.yuhnusfuii.solitairebot.engine.CardRecognizer
 import com.yuhnusfuii.solitairebot.engine.SolitaireSolver
 import com.yuhnusfuii.solitairebot.model.BotMove
@@ -68,6 +69,8 @@ class BotForegroundService : Service() {
     private var isBotRunning = false
     private var botLoopJob: Job? = null
     private var speedIndex = 1 // 0=Slow, 1=Normal, 2=Fast
+    private var nonGameStreak = 0
+    private var lastAdActionTimeMs = 0L
 
     private val speedLabels = arrayOf("0.5x", "1x", "2x")
     private val speedDelaysMs = longArrayOf(950L, 520L, 260L)
@@ -331,6 +334,8 @@ class BotForegroundService : Service() {
             return
         }
         solver.reset()
+        nonGameStreak = 0
+        lastAdActionTimeMs = 0L
         isBotRunning = true
         mainHandler.post {
             btnToggle?.text = "⏸ Dừng"
@@ -374,7 +379,38 @@ class BotForegroundService : Service() {
         }
 
         val board = recognizer.recognize(frame)
+
+        // Smart ad / popup handling: never spam-tap ad content
+        if (!board.isGameScreen) {
+            nonGameStreak++
+            val now = System.currentTimeMillis()
+            if (nonGameStreak >= 2 && now - lastAdActionTimeMs >= 3500L) {
+                lastAdActionTimeMs = now
+                // 1) Try locating a crisp top-right / top-left X close icon first
+                val closeBtn = AdDetector.findCloseButton(frame)
+                frame.recycle()
+                if (closeBtn != null) {
+                    updateStatus("📺 Thấy nút đóng QC, đang đóng...")
+                    acc.performTap(closeBtn.x, closeBtn.y)
+                } else {
+                    // 2) Otherwise send safe BACK action (dismisses dialogs & skippable ads)
+                    updateStatus("📺 Phát hiện quảng cáo/popup — thử BACK...")
+                    acc.performBack()
+                }
+            } else {
+                frame.recycle()
+                updateStatus("📺 Đang chờ qua quảng cáo... (${nonGameStreak})")
+            }
+            delay(1100L)
+            return true
+        }
+
+        // Back on the game screen
         frame.recycle()
+        if (nonGameStreak > 0) {
+            nonGameStreak = 0
+            updateStatus("✓ Đã qua quảng cáo, tiếp tục chơi!")
+        }
 
         return when (val move = solver.chooseNextMove(board)) {
             is BotMove.Drag -> {
