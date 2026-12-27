@@ -1,0 +1,118 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/overlayRoot"
+    android:layout_width="wrap_content"
+    android:layout_height="wrap_content"
+    android:background="@drawable/bg_overlay_panel"
+    android:orientation="vertical"
+    android:padding="10dp"
+    android:elevation="12dp">
+
+    <!-- Header / Drag Handle -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:gravity="center_vertical"
+        android:orientation="horizontal">
+
+        <TextView
+            android:id="@+id/tvOverlayTitle"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:text="♠ Solitaire Bot"
+            android:textColor="#F0FDF4"
+            android:textSize="12sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/btnOverlaySpeed"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginEnd="6dp"
+            android:background="#2A3F32"
+            android:paddingHorizontal="7dp"
+            android:paddingVertical="3dp"
+            android:text="1x"
+            android:textColor="#86EFAC"
+            android:textSize="11sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/btnOverlayClose"
+            android:layout_width="24dp"
+            android:layout_height="24dp"
+            android:gravity="center"
+            android:text="✕"
+            android:textColor="#F87171"
+            android:textSize="13sp"
+            android:textStyle="bold" />
+    </LinearLayout>
+
+    <!-- Controls Row -->
+    <LinearLayout
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="8dp"
+        android:gravity="center_vertical"
+        android:orientation="horizontal">
+
+        <Button
+            android:id="@+id/btnOverlayToggle"
+            style="?android:attr/buttonBarButtonStyle"
+            android:layout_width="wrap_content"
+            android:layout_height="34dp"
+            android:backgroundTint="#22C55E"
+            android:insetTop="0dp"
+            android:insetBottom="0dp"
+            android:minWidth="74dp"
+            android:paddingHorizontal="10dp"
+            android:text="▶ Chạy"
+            android:textColor="#052E16"
+            android:textSize="11sp"
+            android:textStyle="bold" />
+
+        <Button
+            android:id="@+id/btnOverlayStep"
+            style="?android:attr/buttonBarButtonStyle"
+            android:layout_width="wrap_content"
+            android:layout_height="34dp"
+            android:layout_marginStart="6dp"
+            android:backgroundTint="#374151"
+            android:insetTop="0dp"
+            android:insetBottom="0dp"
+            android:minWidth="50dp"
+            android:paddingHorizontal="8dp"
+            android:text="⏭ 1"
+            android:textColor="#F9FAFB"
+            android:textSize="11sp" />
+
+        <Button
+            android:id="@+id/btnOverlayScan"
+            style="?android:attr/buttonBarButtonStyle"
+            android:layout_width="wrap_content"
+            android:layout_height="34dp"
+            android:layout_marginStart="6dp"
+            android:backgroundTint="#4C1D95"
+            android:insetTop="0dp"
+            android:insetBottom="0dp"
+            android:minWidth="46dp"
+            android:paddingHorizontal="8dp"
+            android:text="👁"
+            android:textColor="#EDE9FE"
+            android:textSize="12sp" />
+    </LinearLayout>
+
+    <!-- Status Line -->
+    <TextView
+        android:id="@+id/tvOverlayStatus"
+        android:layout_width="210dp"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="6dp"
+        android:ellipsize="end"
+        android:maxLines="2"
+        android:text="Sẵn sàng. Mở game rồi bấm Chạy."
+        android:textColor="#BBF7D0"
+        android:textSize="10sp" />
+
+</LinearLayout>

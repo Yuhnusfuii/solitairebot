@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Solitaire Bot</string>
+    <string name="accessibility_service_label">Solitaire Bot Auto-Touch</string>
+    <string name="accessibility_service_description">Cho phép Solitaire Bot tự động chạm và kéo lá bài khi bạn bật nút chạy bot.</string>
+    <string name="notif_channel_name">Solitaire Bot</string>
+    <string name="notif_running_title">Solitaire Bot đang chạy</string>
+    <string name="notif_running_text">Chạm để mở lại ứng dụng điều khiển</string>
+</resources>

@@ -1,0 +1,79 @@
+package com.yuhnusfuii.solitairebot
+
+import com.yuhnusfuii.solitairebot.engine.SolitaireSolver
+import com.yuhnusfuii.solitairebot.model.BoardState
+import com.yuhnusfuii.solitairebot.model.BotMove
+import com.yuhnusfuii.solitairebot.model.DetectedCard
+import com.yuhnusfuii.solitairebot.model.PileRect
+import com.yuhnusfuii.solitairebot.model.Suit
+import com.yuhnusfuii.solitairebot.model.TableauColumn
+import com.yuhnusfuii.solitairebot.update.AppUpdater
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class SolitaireSolverTest {
+
+    private fun dummyRect(i: Int) = PileRect(i * 100f, 100f, i * 100f + 80f, 220f)
+
+    @Test
+    fun versionCompare_works() {
+        assertTrue(AppUpdater.compareVersions("1.0.1", "1.0.0") > 0)
+        assertTrue(AppUpdater.compareVersions("2.0", "1.9.9") > 0)
+        assertEquals(0, AppUpdater.compareVersions("1.0.0", "1.0.0"))
+        assertTrue(AppUpdater.compareVersions("1.0.0", "1.1.0") < 0)
+    }
+
+    @Test
+    fun solver_movesAceToFoundationFirst() {
+        val aceHearts = DetectedCard(1, Suit.HEARTS, 50f, 400f, 350f, 450f)
+        val twoSpades = DetectedCard(2, Suit.SPADES, 150f, 400f, 350f, 450f)
+        val board = BoardState(
+            foundations = List(4) { null },
+            foundationRects = (0 until 4).map { dummyRect(it) },
+            wasteCard = null,
+            wasteRect = dummyRect(4),
+            hasStock = true,
+            stockRect = dummyRect(6),
+            columns = listOf(
+                TableauColumn(0, 0, listOf(aceHearts), dummyRect(0)),
+                TableauColumn(1, 1, listOf(twoSpades), dummyRect(1)),
+                TableauColumn(2, 0, emptyList(), dummyRect(2)),
+                TableauColumn(3, 0, emptyList(), dummyRect(3)),
+                TableauColumn(4, 0, emptyList(), dummyRect(4)),
+                TableauColumn(5, 0, emptyList(), dummyRect(5)),
+                TableauColumn(6, 0, emptyList(), dummyRect(6))
+            ),
+            screenWidth = 900,
+            screenHeight = 2000
+        )
+
+        val move = SolitaireSolver().chooseNextMove(board)
+        assertTrue(move is BotMove.Drag)
+        assertTrue((move as BotMove.Drag).description.contains("A♥"))
+    }
+
+    @Test
+    fun solver_detectsGameWon() {
+        val kings = listOf(
+            DetectedCard(13, Suit.HEARTS, 0f, 0f, 0f, 0f),
+            DetectedCard(13, Suit.DIAMONDS, 0f, 0f, 0f, 0f),
+            DetectedCard(13, Suit.SPADES, 0f, 0f, 0f, 0f),
+            DetectedCard(13, Suit.CLUBS, 0f, 0f, 0f, 0f)
+        )
+        val board = BoardState(
+            foundations = kings,
+            foundationRects = (0 until 4).map { dummyRect(it) },
+            wasteCard = null,
+            wasteRect = dummyRect(4),
+            hasStock = false,
+            stockRect = dummyRect(6),
+            columns = (0 until 7).map { TableauColumn(it, 0, emptyList(), dummyRect(it)) },
+            screenWidth = 900,
+            screenHeight = 2000
+        )
+
+        val move = SolitaireSolver().chooseNextMove(board)
+        assertTrue(move is BotMove.GameWon)
+    }
+}
