@@ -59,14 +59,15 @@
 
         <Button
             android:id="@+id/btnOverlayToggle"
-            style="?android:attr/buttonBarButtonStyle"
             android:layout_width="wrap_content"
             android:layout_height="34dp"
             android:backgroundTint="#22C55E"
             android:insetTop="0dp"
             android:insetBottom="0dp"
-            android:minWidth="74dp"
-            android:paddingHorizontal="10dp"
+            android:minWidth="82dp"
+            android:minHeight="0dp"
+            android:paddingHorizontal="12dp"
+            android:paddingVertical="0dp"
             android:text="▶ Chạy"
             android:textColor="#052E16"
             android:textSize="11sp"
@@ -74,45 +75,47 @@
 
         <Button
             android:id="@+id/btnOverlayStep"
-            style="?android:attr/buttonBarButtonStyle"
             android:layout_width="wrap_content"
             android:layout_height="34dp"
             android:layout_marginStart="6dp"
             android:backgroundTint="#374151"
             android:insetTop="0dp"
             android:insetBottom="0dp"
-            android:minWidth="50dp"
-            android:paddingHorizontal="8dp"
+            android:minWidth="52dp"
+            android:minHeight="0dp"
+            android:paddingHorizontal="10dp"
+            android:paddingVertical="0dp"
             android:text="⏭ 1"
             android:textColor="#F9FAFB"
             android:textSize="11sp" />
 
         <Button
             android:id="@+id/btnOverlayScan"
-            style="?android:attr/buttonBarButtonStyle"
             android:layout_width="wrap_content"
             android:layout_height="34dp"
             android:layout_marginStart="6dp"
-            android:backgroundTint="#4C1D95"
+            android:backgroundTint="#6D28D9"
             android:insetTop="0dp"
             android:insetBottom="0dp"
             android:minWidth="46dp"
-            android:paddingHorizontal="8dp"
+            android:minHeight="0dp"
+            android:paddingHorizontal="10dp"
+            android:paddingVertical="0dp"
             android:text="👁"
-            android:textColor="#EDE9FE"
+            android:textColor="#FFFFFF"
             android:textSize="12sp" />
     </LinearLayout>
 
     <!-- Status Line -->
     <TextView
         android:id="@+id/tvOverlayStatus"
-        android:layout_width="210dp"
+        android:layout_width="225dp"
         android:layout_height="wrap_content"
-        android:layout_marginTop="6dp"
+        android:layout_marginTop="7dp"
         android:ellipsize="end"
         android:maxLines="2"
         android:text="Sẵn sàng. Mở game rồi bấm Chạy."
-        android:textColor="#BBF7D0"
-        android:textSize="10sp" />
+        android:textColor="#DCFCE7"
+        android:textSize="11sp" />
 
 </LinearLayout>

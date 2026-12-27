@@ -501,27 +501,31 @@ class CardRecognizer {
         val vec = resampleMask(mask, bw, bh, suitSize, suitSize)
 
         val candidates = if (isRed) listOf(Suit.HEARTS, Suit.DIAMONDS) else listOf(Suit.SPADES, Suit.CLUBS)
+        val aspect = bw.toFloat() / max(1, bh).toFloat()
+
+        // Fast, rock-solid geometric classification for Red suits:
+        // Hearts are wider than tall (aspect ~1.10-1.22) with wide top lobes & center dip.
+        // Diamonds are taller than wide (aspect ~0.72-0.85) with a sharp pointed top.
+        if (isRed) {
+            val topWidth = rowWidthRatio(mask, bw, (bh * 0.15f).toInt().coerceIn(0, bh - 1))
+            val midWidth = rowWidthRatio(mask, bw, (bh * 0.50f).toInt().coerceIn(0, bh - 1))
+            val dip = topCenterDipRatio(mask, bw, bh)
+            val heartScore = (aspect - 0.94f) * 2.5f + (topWidth - midWidth * 0.55f) * 1.2f + dip * 0.8f
+            return if (heartScore >= 0f) Suit.HEARTS else Suit.DIAMONDS
+        }
+
+        // For Black suits: combine ZNCC template similarity + top lobe width ratio
         var bestSuit = candidates.first()
-        var bestScore = -1f
+        var bestScore = -10f
+        val topWidth = rowWidthRatio(mask, bw, (bh * 0.16f).toInt().coerceIn(0, bh - 1))
+        val midWidth = rowWidthRatio(mask, bw, (bh * 0.56f).toInt().coerceIn(0, bh - 1))
+        val topToMid = topWidth / max(0.05f, midWidth)
 
         for (suit in candidates) {
             val tmpl = suitTemplates[suit] ?: continue
-            var score = cosineSimilarity(vec, tmpl)
-
-            // Add geometric tie-breaker features
-            if (isRed) {
-                val topRowMidDip = topCenterDipRatio(mask, bw, bh)
-                if (suit == Suit.HEARTS) score += topRowMidDip * 0.25f
-                else score -= topRowMidDip * 0.20f
-            } else {
-                val topWidth = rowWidthRatio(mask, bw, (bh * 0.15f).toInt().coerceIn(0, bh - 1))
-                val midWidth = rowWidthRatio(mask, bw, (bh * 0.55f).toInt().coerceIn(0, bh - 1))
-                val ratio = topWidth / max(0.05f, midWidth)
-                // Club has wider rounded top lobe than Spade's sharp point
-                if (suit == Suit.CLUBS && ratio > 0.42f) score += 0.15f
-                if (suit == Suit.SPADES && ratio <= 0.42f) score += 0.15f
-            }
-
+            var score = znccSimilarity(vec, tmpl)
+            if (suit == Suit.CLUBS && topToMid > 0.44f) score += 0.25f
+            if (suit == Suit.SPADES && topToMid <= 0.44f) score += 0.25f
             if (score > bestScore) {
                 bestScore = score
                 bestSuit = suit
@@ -543,29 +547,48 @@ class CardRecognizer {
 
         val (mask, dims) = extracted
         val (bw, bh) = dims
-        val aspect = bw.toFloat() / bh.toFloat()
 
-        // Quick strong check: "10" is noticeably wider than single glyphs (aspect > 0.92)
-        if (aspect > 0.98f) {
-            return 10 to 0.90f
+        // "10" is the ONLY rank made of two separate horizontal ink blobs ('1' and '0')
+        if (hasVerticalSplitGap(mask, bw, bh)) {
+            return 10 to 0.95f
         }
 
         val vec = resampleMask(mask, bw, bh, rankW, rankH)
 
         var bestRank = 0
-        var bestScore = -1f
+        var bestScore = -10f
         for ((rank, tmpl) in rankTemplates) {
-            // Penalize 10 if aspect ratio is narrow
-            var score = cosineSimilarity(vec, tmpl)
-            if (rank == 10 && aspect < 0.85f) score -= 0.25f
-            if (rank == 10 && aspect > 0.90f) score += 0.15f
-
+            if (rank == 10) continue // already checked above via vertical split gap
+            val score = znccSimilarity(vec, tmpl)
             if (score > bestScore) {
                 bestScore = score
                 bestRank = rank
             }
         }
-        return if (bestScore >= 0.42f) bestRank to bestScore else 0 to bestScore
+        return if (bestScore >= 0.25f) bestRank to bestScore else 0 to bestScore
+    }
+
+    /** Returns true if the glyph mask has a clean vertical white gap separating '1' and '0'. */
+    private fun hasVerticalSplitGap(mask: Array<BooleanArray>, bw: Int, bh: Int): Boolean {
+        if (bw < bh * 0.72f) return false
+        val xStart = (bw * 0.20f).toInt()
+        val xEnd = (bw * 0.58f).toInt()
+        for (x in xStart..xEnd) {
+            var anyInk = false
+            for (y in 0 until bh) {
+                if (mask[y][x]) {
+                    anyInk = true
+                    break
+                }
+            }
+            if (!anyInk) {
+                // Ensure there is ink on BOTH sides of the gap
+                val leftHas = (0 until x).any { lx -> (0 until bh).any { y -> mask[y][lx] } }
+                val rightHas = (x + 1 until bw).any { rx -> (0 until bh).any { y -> mask[y][rx] } }
+                if (leftHas && rightHas) return true
+            }
+        }
+        return false
     }
 
     private fun topCenterDipRatio(mask: Array<BooleanArray>, bw: Int, bh: Int): Float {
@@ -625,17 +648,30 @@ class CardRecognizer {
         return vec
     }
 
-    private fun cosineSimilarity(a: FloatArray, b: FloatArray): Float {
-        var dot = 0f
-        var na = 0f
-        var nb = 0f
-        for (i in a.indices) {
-            dot += a[i] * b[i]
-            na += a[i] * a[i]
-            nb += b[i] * b[i]
+    /** Zero-mean Normalized Cross-Correlation (ZNCC): penalizes both missing and extra ink. */
+    private fun znccSimilarity(a: FloatArray, b: FloatArray): Float {
+        val n = a.size
+        if (n == 0) return 0f
+        var sumA = 0f
+        var sumB = 0f
+        for (i in 0 until n) {
+            sumA += a[i]
+            sumB += b[i]
         }
-        val denom = sqrt(na * nb)
-        return if (denom > 1e-6f) dot / denom else 0f
+        val meanA = sumA / n
+        val meanB = sumB / n
+        var num = 0f
+        var da = 0f
+        var db = 0f
+        for (i in 0 until n) {
+            val xa = a[i] - meanA
+            val xb = b[i] - meanB
+            num += xa * xb
+            da += xa * xa
+            db += xb * xb
+        }
+        val denom = sqrt(da * db)
+        return if (denom > 1e-6f) num / denom else 0f
     }
 
     private fun hasPurpleCardBack(bitmap: Bitmap, rect: PileRect): Boolean {
@@ -702,7 +738,7 @@ class CardRecognizer {
         val map = mutableMapOf<Int, FloatArray>()
         val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.BLACK
-            textSize = 44f
+            textSize = 54f
             typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
             textAlign = Paint.Align.CENTER
         }
@@ -727,7 +763,7 @@ class CardRecognizer {
     }
 
     private fun renderTextTemplate(text: String, paint: Paint, outW: Int, outH: Int): FloatArray {
-        val size = 64
+        val size = 80
         val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bmp)
         canvas.drawColor(Color.WHITE)
