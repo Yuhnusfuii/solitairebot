@@ -21,6 +21,18 @@ class KlondikeSim(seed: Int, private val drawCount: Int) {
     private val waste = mutableListOf<C>()
     private val found = IntArray(4)
     val won get() = found.all { it == 13 }
+    var undos = 0
+    private var last: (() -> Unit)? = null
+
+    private fun remember() {
+        val piles = hidden + up + listOf(stock, waste)
+        val copies = piles.map { it.toList() }
+        val f = found.copyOf()
+        last = {
+            piles.forEachIndexed { i, p -> p.clear(); p += copies[i] }
+            f.copyInto(found)
+        }
+    }
 
     fun board(): BoardState {
         fun d(c: C) = DetectedCard(c.rank, c.suit, 0f, 0f, 0f, 0f)
@@ -34,6 +46,14 @@ class KlondikeSim(seed: Int, private val drawCount: Int) {
     }
 
     fun apply(sig: String) {
+        if (sig == "UNDO") {
+            // The game takes back a single move only
+            checkNotNull(last) { "nothing to undo" }()
+            last = null
+            undos++
+            return
+        }
+        remember()
         if (sig == "STOCK") {
             if (stock.isEmpty()) {
                 stock += waste.reversed()

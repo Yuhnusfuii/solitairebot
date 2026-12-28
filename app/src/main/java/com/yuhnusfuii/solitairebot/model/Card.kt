@@ -86,7 +86,9 @@ data class BoardState(
     /** How many waste cards are visible side by side (0..3). */
     val wasteFan: Int = if (wasteCard == null) 0 else 1,
     /** Only meaningful when [isGameScreen] is false. */
-    val popup: Popup = Popup.NONE
+    val popup: Popup = Popup.NONE,
+    /** The "play again" button of the window that ends a lost game. */
+    val replayButton: PileRect? = null
 ) {
     fun foundationRankFor(suit: Suit): Int {
         var best = 0

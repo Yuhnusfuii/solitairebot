@@ -1,6 +1,7 @@
 package com.yuhnusfuii.solitairebot
 
 import com.yuhnusfuii.solitairebot.engine.CardRecognizer
+import com.yuhnusfuii.solitairebot.engine.DealBook
 import com.yuhnusfuii.solitairebot.engine.SolitaireSolver
 import com.yuhnusfuii.solitairebot.model.BoardState
 import com.yuhnusfuii.solitairebot.model.BotMove
@@ -122,7 +123,7 @@ class SolitaireSolverTest {
                 val move = solver.chooseNextMove(board)
                 if (top != null && top.rank <= 2 && board.foundationRankFor(top.suit) == top.rank - 1) {
                     seen++
-                    assertTrue("deal $seed: $move with ${top.shortLabel()} open", move is BotMove.Drag)
+                    assertTrue("deal $seed: $move with ${top.shortLabel()} open", move is BotMove.Drag || solver.solved)
                 }
                 sim.apply((move as? BotMove.Drag)?.signature ?: (move as? BotMove.Tap)?.signature ?: break)
             }
@@ -168,6 +169,71 @@ class SolitaireSolverTest {
         assertTrue("draw-1 win rate $one", one >= 0.5)
         val three = KlondikeSim.winRate(80, drawCount = 3) { SolitaireSolver(100)::chooseNextMove }
         assertTrue("draw-3 win rate $three", three >= 0.25)
+    }
+
+    /** Plays one game to its end; [undoWorks] tells whether the game reacts to its undo button. */
+    private fun play(seed: Int, solver: SolitaireSolver, undoWorks: Boolean = true): Boolean {
+        val sim = KlondikeSim(seed, 3)
+        var steps = 0
+        while (!sim.won) {
+            assertTrue("deal $seed goes on forever", steps++ < 1500)
+            val move = solver.chooseNextMove(sim.board())
+            val sig = (move as? BotMove.Drag)?.signature ?: (move as? BotMove.Tap)?.signature ?: break
+            if (sig == "UNDO") undos++
+            if (sig != "UNDO" || undoWorks) sim.apply(sig)
+        }
+        return sim.won
+    }
+
+    private var undos = 0
+
+    @Test
+    fun solver_getsBetterAtALevelItKnows() {
+        val deals = 60
+        val wins = IntArray(4)
+        for (seed in 0 until deals) {
+            var saved = ""
+            for (attempt in wins.indices) {
+                // A new solver each time: what it learned has to come from the saved notes
+                if (play(seed, SolitaireSolver(100, book = DealBook(saved) { saved = it }))) {
+                    for (i in attempt until wins.size) wins[i]++
+                    break
+                }
+            }
+        }
+        assertTrue("won by attempt: ${wins.toList()} of $deals", wins[3] >= deals * 0.65 && wins[3] >= wins[0] + deals / 5)
+    }
+
+    @Test
+    fun solver_survivesWrongNotes() {
+        for (seed in 0 until 25) {
+            var saved = ""
+            play(seed, SolitaireSolver(60, book = DealBook(saved) { saved = it }))
+            // Same open cards, but the pile and the lower half of the columns are noted in reverse
+            val head = saved.substringBefore(':')
+            val cards = saved.substringAfter(':')
+            val wrong = "$head:${cards.take(28)}${cards.drop(28).reversed()}"
+            play(seed, SolitaireSolver(60, book = DealBook(wrong)))
+        }
+        play(1, SolitaireSolver(60, book = DealBook("garbage\n3:abc\n:\n" + "1:" + "0".repeat(52))))
+    }
+
+    @Test
+    fun solver_doesNotInsistOnADeadUndoButton() {
+        for (seed in 0 until 25) {
+            undos = 0
+            play(seed, SolitaireSolver(60), undoWorks = false)
+            assertTrue("$undos", undos <= 1)
+        }
+    }
+
+    @Test
+    fun solver_noticesThatTheLevelStartedAgain() {
+        val solver = SolitaireSolver(60)
+        play(3, solver)
+        val before = solver.attemptNumber
+        solver.chooseNextMove(KlondikeSim(3, 3).board())
+        assertEquals(before + 1, solver.attemptNumber)
     }
 
     @Test

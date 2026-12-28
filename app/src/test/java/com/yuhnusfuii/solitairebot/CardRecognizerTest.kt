@@ -58,6 +58,9 @@ class CardRecognizerTest {
             assertFalse(file, board.isGameScreen)
             assertEquals(file, popup, board.popup)
         }
+        val button = CardRecognizer().recognize(TestImages.resource("oh_no.jpg")).replayButton!!
+        assertEquals(288f, button.centerX, 20f)
+        assertEquals(668f, button.centerY, 25f)
     }
 
     @Test

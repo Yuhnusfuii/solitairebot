@@ -53,10 +53,11 @@ class CardRecognizer {
         val stockRect = PileRect(colRects[6].left, rowTop, colRects[6].right, rowBottom)
 
         if (!isGameScreen(img, colRects)) {
+            val (popup, replay) = popupOn(img)
             return BoardState(
                 List(4) { null }, foundationRects, null, wasteRect, false, stockRect,
                 colRects.mapIndexed { i, r -> TableauColumn(i, 0, emptyList(), r) },
-                w, h, isGameScreen = false, popup = popupOn(img)
+                w, h, isGameScreen = false, popup = popup, replayButton = replay
             )
         }
 
@@ -98,18 +99,19 @@ class CardRecognizer {
     }
 
     /** The game darkens the table behind its own windows; an ad covers it completely. */
-    private fun popupOn(img: PixelImage): Popup {
+    private fun popupOn(img: PixelImage): Pair<Popup, PileRect?> {
         fun share(y: Float, x0: Float, x1: Float, test: (Int) -> Boolean): Float =
             (0..20).count { test(img[(img.width * (x0 + (x1 - x0) * it / 20f)).toInt(), (img.height * y).toInt()]) } / 21f
 
         val table = (0..6).map { share(0.70f + it * 0.02f, 0.03f, 0.75f, ::isDarkFelt) }
-        if (table.average() < 0.85) return Popup.NONE
+        if (table.average() < 0.85) return Popup.NONE to null
         // "NO MOVES!" on a golden ribbon across the screen...
-        if ((0..8).count { share(0.40f + it * 0.01f, 0.18f, 0.82f, ::isGold) >= 0.7f } >= 2) return Popup.NO_MOVES
+        if ((0..8).count { share(0.40f + it * 0.01f, 0.18f, 0.82f, ::isGold) >= 0.7f } >= 2) return Popup.NO_MOVES to null
         // ...followed by "OH NO!" with a green button above a blue one
         val green = (0..12).any { share(0.36f + it * 0.01f, 0.30f, 0.70f, ::isGreenButton) >= 0.8f }
-        val blue = (0..12).any { share(0.46f + it * 0.01f, 0.30f, 0.70f, ::isBlueButton) >= 0.8f }
-        return if (green && blue) Popup.NO_MOVES else Popup.DIALOG
+        val blue = (0..12).map { 0.46f + it * 0.01f }.filter { share(it, 0.30f, 0.70f, ::isBlueButton) >= 0.8f }
+        if (!green || blue.isEmpty()) return Popup.DIALOG to null
+        return Popup.NO_MOVES to PileRect(img.width * 0.3f, img.height * blue.first(), img.width * 0.7f, img.height * blue.last())
     }
 
     private fun hasDuplicates(board: BoardState): Boolean {

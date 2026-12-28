@@ -18,12 +18,7 @@ import kotlin.random.Random
  * A move only counts as played once the board really changed; otherwise it is retried and finally
  * banned, so a missed touch neither loses a good move nor repeats forever.
  */
-class SolitaireSolver(private val samples: Int = 1000, private val seed: Int = 1) {
-
-    private enum class Kind { TABLEAU, TABLEAU_TO_FOUNDATION, DECK_TO_TABLEAU, DECK_TO_FOUNDATION, FOUNDATION_TO_TABLEAU, DRAW }
-
-    /** [src] is a column, a deck index or a suit; [at] the index of the card inside column [src]. */
-    private class Move(val kind: Kind, val card: Int, val src: Int, val dst: Int, val at: Int = 0)
+class SolitaireSolver(private val samples: Int = 1000, private val seed: Int = 1, private val book: DealBook = DealBook()) {
 
     private val table = KlondikeTable()
     private var drawKnown = false
@@ -46,6 +41,32 @@ class SolitaireSolver(private val samples: Int = 1000, private val seed: Int = 1
     private var hasNext = false
     private var interrupted = false
 
+    /** The table right before the last played move, for taking that move back. */
+    private val before = KlondikeTable()
+    private var lastMove: Move? = null
+    /** Everything known about this level, from earlier games too. */
+    private var deal = Deal()
+    /** Whether [deal] also covers the stock; not for a game joined halfway. */
+    private var knowsStock = false
+    private var searched = ""
+    private var pendingDraws = 0
+    /** Draws that showed another card than noted, and draws since the last progress. */
+    private var surprises = 0
+    private var idleDraws = 0
+    private var learned = false
+
+    /** The complete way to win is known; from here on nothing is left to chance. */
+    var solved = false
+        private set
+    val attemptNumber: Int get() = deal.plays
+    /** Playing this level again makes sense: the last game showed new cards, or there was only one so far. */
+    val worthReplaying: Boolean get() = knowsStock && (learned || deal.plays < 3)
+    /** Cleared for good when the game does not react to its undo button. */
+    private var canUndo = true
+    private var value = FloatArray(0)
+    /** How many of the simulated games the last picked move won. */
+    private var winShare = 1f
+
     fun reset() {
         table.n = 0
         table.p = 0
@@ -63,6 +84,14 @@ class SolitaireSolver(private val samples: Int = 1000, private val seed: Int = 1
         progress = Int.MIN_VALUE
         hasNext = false
         interrupted = false
+        lastMove = null
+        deal = Deal()
+        knowsStock = false
+        searched = ""
+        solved = false
+        learned = false
+        surprises = 0
+        idleDraws = 0
     }
 
     /**
@@ -84,6 +113,8 @@ class SolitaireSolver(private val samples: Int = 1000, private val seed: Int = 1
     /** An ad or a popup swallowed the last touch, so a missing reaction is not the move's fault. */
     fun onInterrupted() {
         interrupted = true
+        // A window right after the undo button: it probably wants something for it
+        if (lastSig == UNDO) canUndo = false
     }
 
     fun chooseNextMove(board: BoardState): BotMove {
@@ -94,22 +125,34 @@ class SolitaireSolver(private val samples: Int = 1000, private val seed: Int = 1
         observe(board)
         if (stockFails >= 6) return BotMove.Stuck("Bấm rút bài nhưng game không phản hồi")
 
+        if (idleDraws == MAX_IDLE_DRAWS / 2) distrustStock()
+        if (idleDraws > MAX_IDLE_DRAWS) return BotMove.Stuck("Rút mãi mà không đi thêm được nước nào, ván này có lẽ bí rồi")
+
+        if (secondThoughts()) return undo(board)
+
         // Aces and twos are never needed on the tableau, and one lying ready is not worth walking past
-        movesOf(table).firstOrNull {
+        if (!solved) movesOf(table).firstOrNull {
             it.card >= 0 && it.card % 13 <= 1 && signature(it) !in banned &&
                 (it.kind == Kind.TABLEAU_TO_FOUNDATION || (it.kind == Kind.DECK_TO_FOUNDATION && it.src == table.p - 1))
         }?.let { return play(board, it) }
 
         // On the way to a stock card chosen earlier: nothing new to think about until it shows up
         val top = if (table.p > 0) table.deck[table.p - 1] else -1
-        if (pendingCard >= 0 && pendingCard != top && reachableNow(pendingCard)) return draw(board, pendingCard)
+        if (pendingCard >= 0 && pendingCard != top && reachableNow(pendingCard)) {
+            if (++pendingDraws <= 2 * table.n / table.drawCount + 4) return draw(board, pendingCard)
+            // Twice around and it never showed up: the noted order must be wrong
+            distrustStock()
+        }
         pendingCard = -1
 
         if (plan.isNotEmpty()) {
             val next = movesOf(table).firstOrNull { signature(it) == plan.first() && plan.first() !in banned }
             if (next != null) return carryOut(board, next)
             plan.clear()
+            solved = false
         }
+
+        followTheWin()?.let { return carryOut(board, it) }
 
         var moves = candidates()
         if (moves.isEmpty()) {
@@ -122,18 +165,76 @@ class SolitaireSolver(private val samples: Int = 1000, private val seed: Int = 1
             banned.clear()
             moves = candidates()
         }
-        val best = pick(moves)
+        val peeks = if (canUndo) moves.filter { uncoversUnknown(it) } else emptyList()
+        val best = pick(if (peeks.isNotEmpty() && moves.size > 1) peeks else moves)
+            ?: explore()
             ?: return BotMove.Stuck("Ván này bí rồi: đã thử hết mọi cách xếp mà không còn nước nào")
+        if (winShare < HOPELESS) explore()?.let { return carryOut(board, it) }
         if (best.kind != Kind.DRAW && ++idleMoves > MAX_IDLE) {
             return BotMove.Stuck("Đi loanh quanh mãi không tiến triển, ván này có lẽ bí rồi")
         }
         return carryOut(board, best)
     }
 
+    /** With every card known, the game is a puzzle that can be solved to the end. */
+    private fun followTheWin(): Move? {
+        val t = table
+        if ((0 until t.n).any { t.deck[it] < 0 } || (0 until 7).any { i -> (0 until t.hid[i]).any { t.col[i][it] < 0 } }) return null
+        val here = key(t) + "@" + t.p
+        if (here == searched) return null
+        val win = DealSearch().solve(t)
+        solved = win != null
+        if (win == null) {
+            searched = here
+            return null
+        }
+        if (win.isNotEmpty()) {
+            plan.addAll(win.map(::signature))
+            return win[0]
+        }
+        // Any move from which the simple way of playing still wins, preferably without drawing
+        val scratch = KlondikeTable()
+        return movesOf(t).filter { m ->
+            scratch.copyFrom(t)
+            apply(scratch, m)
+            signature(m) !in banned && m.kind != Kind.FOUNDATION_TO_TABLEAU && key(scratch) !in visited && scratch.playOut() == 1f
+        }.maxByOrNull { -drawCost(it) + if (it.kind == Kind.TABLEAU) -0.001f else 0f }
+    }
+
+    /**
+     * This game looks lost, but the level comes back with the same cards: head for one that was never
+     * seen, so that the next attempt knows more.
+     */
+    private fun explore(): Move? {
+        val t = table
+        if (!knowsStock) return null
+        val here = key(t) + "?" + t.p
+        if (here == searched) return null
+        val unseen = unseenCards()
+        val unknown = BooleanArray(52)
+        for (c in unseen) unknown[c] = true
+        val way = DealSearch(intArrayOf(30, 200)).explore(imagine(unseen, 0), unknown)
+        if (way == null) {
+            searched = here
+            return null
+        }
+        plan.addAll(way.map(::signature))
+        return way[0]
+    }
+
+    private fun distrustStock() {
+        deal.stock.fill(-1)
+        forget(table.n)
+        plan.clear()
+        solved = false
+        surprises = 0
+    }
+
     private fun carryOut(board: BoardState, best: Move): BotMove {
         if (best.kind == Kind.DRAW) return draw(board, -1)
         if ((best.kind == Kind.DECK_TO_TABLEAU || best.kind == Kind.DECK_TO_FOUNDATION) && best.src != table.p - 1) {
             pendingCard = best.card
+            pendingDraws = 0
             return draw(board, best.card)
         }
         return play(board, best)
@@ -142,6 +243,12 @@ class SolitaireSolver(private val samples: Int = 1000, private val seed: Int = 1
     // ---- what is known -----------------------------------------------------------------------
 
     private fun observe(board: BoardState) {
+        val untouched = isUntouched(board)
+        lastBoard?.let { old ->
+            // The level was started again, or another one
+            val undealt = board.columns.sumOf { it.hiddenCount } - old.columns.sumOf { it.hiddenCount }
+            if (undealt > 2 || untouched && lastSig != UNDO && !isUntouched(old)) reset()
+        }
         val previous = lastBoard
         val changed = previous == null || previous.stateSignature() != board.stateSignature()
         val excused = interrupted
@@ -149,6 +256,8 @@ class SolitaireSolver(private val samples: Int = 1000, private val seed: Int = 1
         if (!changed) {
             if (excused) {
                 // Same position as before the interruption: simply do it again
+            } else if (lastSig == UNDO) {
+                canUndo = false
             } else if (lastSig == STOCK) {
                 stockFails++
             } else if (lastSig.isNotEmpty() && ++attempt >= MAX_ATTEMPTS) {
@@ -159,11 +268,13 @@ class SolitaireSolver(private val samples: Int = 1000, private val seed: Int = 1
             attempt = 0
             stockFails = 0
             if (lastSig == plan.firstOrNull()) plan.removeFirst()
+            if (lastSig == UNDO) {
+                table.copyFrom(before)
+            }
         }
         val inPlay = board.columns.sumOf { it.hiddenCount + it.cards.size } + board.foundations.sumOf { it?.rank ?: 0 }
         val size = (52 - inPlay).coerceIn(0, 24)
         val hidden = board.columns.sumOf { it.hiddenCount }
-        if (previous != null && hidden > previous.columns.sumOf { it.hiddenCount } + 2) reset() // a new deal
 
         val t = table
         for (i in 0 until 7) {
@@ -174,16 +285,70 @@ class SolitaireSolver(private val samples: Int = 1000, private val seed: Int = 1
             c.cards.forEachIndexed { k, card -> t.col[i][c.hiddenCount + k] = id(card) }
         }
         for (s in 0 until 4) t.found[s] = board.foundationRankFor(Suit.entries[s])
-        if (changed) trackDeck(board, previous, size)
+        if (previous == null) recognizeDeal(board, untouched)
+        var news = false
+        for (i in 0 until 7) {
+            val h = t.hid[i]
+            // The lowest card of a column is the dealt one only until the column was emptied
+            val fresh = h > 0 || previous != null && previous.columns[i].hiddenCount > 0
+            if (t.len[i] > h && h < 7 && fresh && deal.learn(deal.dealt[i], h, t.col[i][h])) news = true
+        }
+        for (i in 0 until 7) for (k in 0 until minOf(7, t.hid[i])) {
+            val c = deal.dealt[i][k]
+            t.col[i][k] = if (c >= 0 && !isOpen(c, -1)) c else -1
+        }
+        if (changed) {
+            if (!(lastSig == UNDO && size == t.n)) trackDeck(board, previous, size)
+            if (knowsStock && readFromBook(board, size)) news = true
+            if (news) {
+                learned = true
+                book.store()
+            }
+        }
         lastBoard = board
 
         val now = t.found.sum() * 100 - hidden * 100 - size
         if (now > progress) {
             progress = now
             idleMoves = 0
+            idleDraws = 0
             banned.clear()
         }
         if (changed) visited += key(t)
+    }
+
+    private fun isUntouched(board: BoardState) = board.foundations.all { it == null } &&
+        board.columns.withIndex().all { (i, c) -> c.hiddenCount == i && c.cards.size == 1 }
+
+    private fun recognizeDeal(board: BoardState, untouched: Boolean) {
+        val old = if (untouched) book.open(board.columns.map { id(it.cards[0]) }) else book.recall(table)
+        deal = old ?: Deal()
+        knowsStock = old != null
+    }
+
+    /**
+     * The pile holds what the level started with, minus the cards that lie in the open by now: each of
+     * them was the waste card once and is noted. Returns whether the waste card was news.
+     */
+    private fun readFromBook(board: BoardState, size: Int): Boolean {
+        val t = table
+        val left = (0 until 24).filter { deal.stock[it] < 0 || !isOpen(deal.stock[it], -1) }
+        if (left.size != size) return false
+        val top = board.wasteCard?.let(::id) ?: -1
+        var news = false
+        if (top >= 0) {
+            val at = left.indexOfFirst { deal.stock[it] == top }
+            if (at >= 0 && (board.hasStock || at == size - 1)) {
+                t.p = at + 1
+                deckSynced = true
+            } else if (deckSynced && (at < 0 || !board.hasStock)) {
+                news = deal.learn(deal.stock, left[t.p - 1], top)
+            } else {
+                return false
+            }
+        }
+        for (i in 0 until size) t.deck[i] = deal.stock[left[i]]
+        return news
     }
 
     /** Follows the stock pile: every card seen once is known by its position from then on. */
@@ -222,6 +387,7 @@ class SolitaireSolver(private val samples: Int = 1000, private val seed: Int = 1
         t.p = actual
         if (actual > 0) {
             if (t.deck[actual - 1] >= 0 && t.deck[actual - 1] != top) {
+                if (lastSig == STOCK && ++surprises >= 3) distrustStock()
                 forget(size)
                 deckSynced = top < 0 || !board.hasStock
             }
@@ -250,6 +416,57 @@ class SolitaireSolver(private val samples: Int = 1000, private val seed: Int = 1
             hit
         }
         return hit
+    }
+
+    private fun uncoversUnknown(m: Move): Boolean {
+        val t = table
+        return when (m.kind) {
+            Kind.TABLEAU -> m.at > 0 && m.at == t.hid[m.src] && t.col[m.src][m.at - 1] < 0
+            Kind.TABLEAU_TO_FOUNDATION -> t.hid[m.src] > 0 && t.len[m.src] == t.hid[m.src] + 1 && t.col[m.src][t.hid[m.src] - 1] < 0
+            else -> false
+        }
+    }
+
+    /**
+     * The last move uncovered a new card. Knowing it now, would another move have been better? Then
+     * take the move back: the card stays known.
+     */
+    private fun secondThoughts(): Boolean {
+        val m = lastMove ?: return false
+        lastMove = null
+        if (!canUndo || m.card % 13 <= 1) return false
+        val now = KlondikeTable().also { it.copyFrom(table) }
+        if (now.hid.sum() != before.hid.sum() - 1 || lastSig != signature(m)) return false
+        val depth = before.hid[m.src] - 1
+        if (before.col[m.src][depth] >= 0) return false // knew that card already
+        before.col[m.src][depth] = deal.dealt[m.src][depth]
+        val key = key(now)
+        visited -= key
+        table.copyFrom(before)
+        val moves = candidates()
+        val at = moves.indexOfFirst { signature(it) == signature(m) }
+        var back = false
+        if (at >= 0 && moves.size > 1) {
+            back = if (moves.any { uncoversUnknown(it) }) {
+                true
+            } else {
+                val best = pick(moves)
+                best != null && best !== moves[at] && value[moves.indexOf(best)] > value[at] + UNDO_GAIN
+            }
+        }
+        table.copyFrom(now)
+        if (!back) visited += key
+        return back
+    }
+
+    private fun undo(board: BoardState): BotMove {
+        lastSig = UNDO
+        hasNext = false
+        plan.clear()
+        pendingCard = -1
+        next.copyFrom(before)
+        hasNext = true
+        return BotMove.Tap(board.screenWidth * 0.78f, board.screenHeight * 0.88f, "Lùi lại, thử nước khác", UNDO)
     }
 
     // ---- choosing ----------------------------------------------------------------------------
@@ -291,53 +508,13 @@ class SolitaireSolver(private val samples: Int = 1000, private val seed: Int = 1
         return emptyList()
     }
 
-    private fun movesOf(t: KlondikeTable): List<Move> {
-        val out = ArrayList<Move>()
-        for (i in 0 until 7) if (t.len[i] > 0 && t.toFoundation(t.top(i))) {
-            out += Move(Kind.TABLEAU_TO_FOUNDATION, t.top(i), i, t.top(i) / 13)
-        }
-        for (s in 0 until 7) for (k in t.hid[s] until t.len[s]) {
-            var emptyTried = false
-            for (d in 0 until 7) {
-                if (d == s || !fits(t.col[s][k], t.top(d))) continue
-                if (t.top(d) == NONE) {
-                    if (emptyTried || (k == 0 && t.hid[s] == 0)) continue
-                    emptyTried = true
-                }
-                out += Move(Kind.TABLEAU, t.col[s][k], s, d, k)
-            }
-        }
-        var unknown = false
-        val tried = HashSet<Int>()
-        t.reachable { i ->
-            val c = t.deck[i]
-            if (c < 0) {
-                unknown = true
-            } else if (tried.add(i)) {
-                if (t.toFoundation(c)) out += Move(Kind.DECK_TO_FOUNDATION, c, i, c / 13)
-                var emptyTried = false
-                for (d in 0 until 7) if (fits(c, t.top(d))) {
-                    if (t.top(d) == NONE) {
-                        if (emptyTried) continue
-                        emptyTried = true
-                    }
-                    out += Move(Kind.DECK_TO_TABLEAU, c, i, d)
-                }
-            }
-            false
-        }
-        for (s in 0 until 4) if (t.found[s] > 2) {
-            val c = s * 13 + t.found[s] - 1
-            for (d in 0 until 7) if (t.top(d) != NONE && fits(c, t.top(d))) out += Move(Kind.FOUNDATION_TO_TABLEAU, c, s, d)
-        }
-        if (unknown) out += Move(Kind.DRAW, -1, 0, 0)
-        return out
-    }
-
     private fun pick(moves: List<Move>): Move? {
+        winShare = 1f
         if (moves.size <= 1) return moves.firstOrNull()
+        value = FloatArray(moves.size)
+        val wins = IntArray(moves.size)
 
-        val unseen = (0 until 52).filter { c -> !isOpen(c, -1) && (0 until table.n).none { table.deck[it] == c } }.toIntArray()
+        val unseen = unseenCards()
         var field = moves.indices.toList()
         // Tie-breaker against pointless shuffling
         val bias = FloatArray(moves.size) { i ->
@@ -352,11 +529,16 @@ class SolitaireSolver(private val samples: Int = 1000, private val seed: Int = 1
             val count = maxOf(4, (samples * share * (if (field.size <= 4) 2 else 1)).toInt())
             val from = done
             val round = IntStream.range(from, from + count).parallel().mapToObj { s -> sample(moves, field, unseen, s) }.toList0()
-            for (r in round) for (k in field.indices) total[field[k]] += r[k]
+            for (r in round) for (k in field.indices) {
+                total[field[k]] += r[k]
+                if (r[k] == 1f) wins[field[k]]++
+            }
             done += count
+            for (k in field) value[k] = total[k] / done + bias[k]
             field = field.sortedByDescending { total[it] / done + bias[it] }.take(keep)
             if (field.size == 1) break
         }
+        winShare = wins[field[0]] / done.toFloat()
         return moves[field[0]]
     }
 
@@ -375,33 +557,28 @@ class SolitaireSolver(private val samples: Int = 1000, private val seed: Int = 1
 
     private fun <T> java.util.stream.Stream<T>.toList0(): List<T> = collect(java.util.stream.Collectors.toList())
 
-    private fun sample(moves: List<Move>, field: List<Int>, unseen: IntArray, s: Int): FloatArray {
+    private fun unseenCards(): IntArray =
+        (0 until 52).filter { c -> !isOpen(c, -1) && (0 until table.n).none { table.deck[it] == c } && (0 until 7).none { i -> (0 until table.hid[i]).any { table.col[i][it] == c } } }.toIntArray()
+
+    /** The table with the unknown cards dealt at random. */
+    private fun imagine(unseen: IntArray, s: Int): KlondikeTable {
         val cards = unseen.copyOf()
-        cards.shuffle(Random(seed * 1_000_003 + s))
+        cards.shuffle(Random((seed + deal.plays) * 1_000_003 + s))
         val world = KlondikeTable()
         world.copyFrom(table)
         var u = 0
-        for (i in 0 until 7) for (k in 0 until world.hid[i]) world.col[i][k] = cards.getOrElse(u++) { 0 }
+        for (i in 0 until 7) for (k in 0 until world.hid[i]) if (world.col[i][k] < 0) world.col[i][k] = cards.getOrElse(u++) { 0 }
         for (i in 0 until world.n) if (world.deck[i] < 0) world.deck[i] = cards.getOrElse(u++) { 0 }
+        return world
+    }
+
+    private fun sample(moves: List<Move>, field: List<Int>, unseen: IntArray, s: Int): FloatArray {
+        val world = imagine(unseen, s)
         val play = KlondikeTable()
         return FloatArray(field.size) { k ->
             play.copyFrom(world)
             apply(play, moves[field[k]])
             play.playOut()
-        }
-    }
-
-    private fun apply(t: KlondikeTable, m: Move) {
-        when (m.kind) {
-            Kind.TABLEAU -> t.moveRun(m.src, m.at, m.dst)
-            Kind.TABLEAU_TO_FOUNDATION -> t.popToFoundation(m.src)
-            Kind.DECK_TO_TABLEAU -> t.put(m.dst, t.takeDeck(m.src))
-            Kind.DECK_TO_FOUNDATION -> t.found[t.takeDeck(m.src) / 13]++
-            Kind.FOUNDATION_TO_TABLEAU -> {
-                t.found[m.src]--
-                t.put(m.dst, m.card)
-            }
-            Kind.DRAW -> t.p = t.drawn(t.p)
         }
     }
 
@@ -426,6 +603,8 @@ class SolitaireSolver(private val samples: Int = 1000, private val seed: Int = 1
         next.copyFrom(table)
         apply(next, m)
         hasNext = true
+        before.copyFrom(table)
+        lastMove = m
 
         val card: DetectedCard = when (m.kind) {
             Kind.TABLEAU, Kind.TABLEAU_TO_FOUNDATION -> board.columns[m.src].cards.first { id(it) == m.card }
@@ -462,6 +641,7 @@ class SolitaireSolver(private val samples: Int = 1000, private val seed: Int = 1
     }
 
     private fun draw(board: BoardState, wanted: Int): BotMove {
+        idleDraws++
         lastSig = STOCK
         next.copyFrom(table)
         next.p = next.drawn(next.p)
@@ -484,8 +664,12 @@ class SolitaireSolver(private val samples: Int = 1000, private val seed: Int = 1
 
     private companion object {
         const val STOCK = "STOCK"
+        const val HOPELESS = 0.03f
+        const val UNDO = "UNDO"
+        const val UNDO_GAIN = 0.01f
         const val MAX_ATTEMPTS = 4
         const val MAX_IDLE = 60
+        const val MAX_IDLE_DRAWS = 120
         const val MAX_POSITIONS = 5000
         const val MAX_RESCUES = 3
         // As shares of a won game; higher values save more draws but lose games

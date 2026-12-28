@@ -30,6 +30,7 @@ import androidx.core.app.NotificationCompat
 import com.yuhnusfuii.solitairebot.R
 import com.yuhnusfuii.solitairebot.engine.AdDetector
 import com.yuhnusfuii.solitairebot.engine.CardRecognizer
+import com.yuhnusfuii.solitairebot.engine.DealBook
 import com.yuhnusfuii.solitairebot.engine.PixelImage
 import com.yuhnusfuii.solitairebot.engine.SolitaireSolver
 import com.yuhnusfuii.solitairebot.model.BoardState
@@ -62,7 +63,11 @@ class BotForegroundService : Service() {
     private var tvStatus: TextView? = null
 
     private val recognizer = CardRecognizer()
-    private val solver = SolitaireSolver()
+    /** Survives restarts: every level is dealt the same way each time. */
+    private val notes by lazy { getSharedPreferences("levels", MODE_PRIVATE) }
+    private val solver by lazy {
+        SolitaireSolver(book = DealBook(notes.getString("deals", "").orEmpty()) { notes.edit().putString("deals", it).apply() })
+    }
 
     /** Only one step may touch the screen at a time. */
     private val stepMutex = Mutex()
@@ -74,6 +79,11 @@ class BotForegroundService : Service() {
     private var nonGameStreak = 0
     private var blindStreak = 0
     private var lostStreak = 0
+    private var replayTaps = 0
+    private var lastReplayMs = 0L
+    /** The board without a move left, and since when; the game needs a moment to notice it as well. */
+    private var stuckSig = ""
+    private var stuckSinceMs = 0L
     private var dragPatienceMs = 0L
     private var unreadableStreak = 0
     private var lastBoardSig = ""
@@ -315,6 +325,8 @@ class BotForegroundService : Service() {
         blindStreak = 0
         unreadableStreak = 0
         lostStreak = 0
+        replayTaps = 0
+        stuckSig = ""
         lastBoardSig = ""
         botLoopJob?.cancel()
         lastAdActionTimeMs = 0L
@@ -377,13 +389,29 @@ class BotForegroundService : Service() {
         if (!board.isGameScreen) {
             nonGameStreak++
             solver.onInterrupted()
+            val now = System.currentTimeMillis()
             if (board.popup == Popup.NO_MOVES) {
-                // Seen twice in a row, so it is not just something flying by
-                if (++lostStreak >= 2) {
-                    updateStatus("🃏 Game báo hết nước đi, ván này thua rồi. Mở ván mới rồi bấm Chạy nhé!")
+                val replay = board.replayButton
+                lostStreak++
+                if (!solver.worthReplaying) {
+                    // Seen twice in a row, so it is not just something flying by
+                    if (lostStreak < 2) return true.also { delay(500L) }
+                    updateStatus("🃏 Thua rồi, và chơi lại màn này cũng không lật thêm được lá nào mới. Bạn đổi màn khác rồi bấm Chạy nhé!")
                     return false
                 }
-                delay(500L)
+                if (replay != null && lostStreak >= 2 && now - lastReplayMs > 4000L) {
+                    if (++replayTaps > 3) {
+                        updateStatus("🃏 Thua rồi. Bạn bấm chơi lại màn này rồi bấm Chạy nhé, bot đã nhớ bài!")
+                        return false
+                    }
+                    lastReplayMs = now
+                    updateStatus("🔁 Thua lần ${solver.attemptNumber}, nhưng đã nhớ bài. Chơi lại...")
+                    acc.performTap(replay.centerX, replay.centerY)
+                } else {
+                    updateStatus("🃏 Game báo hết nước đi...")
+                }
+                if (lostStreak > 25) return false
+                delay(600L)
                 return true
             }
             lostStreak = 0
@@ -393,7 +421,6 @@ class BotForegroundService : Service() {
                 delay(1100L)
                 return true
             }
-            val now = System.currentTimeMillis()
             if (nonGameStreak >= 2 && now - lastAdActionTimeMs >= 3500L) {
                 lastAdActionTimeMs = now
                 // 1) Try locating a crisp top-right / top-left X close icon first
@@ -417,6 +444,7 @@ class BotForegroundService : Service() {
 
         // Back on the game screen
         lostStreak = 0
+        replayTaps = 0
         if (nonGameStreak > 0) {
             nonGameStreak = 0
             updateStatus("✓ Đã qua quảng cáo, tiếp tục chơi!")
@@ -435,11 +463,17 @@ class BotForegroundService : Service() {
         }
         unreadableStreak = 0
         lastBoardSig = board.stateSignature()
+        if (stuckSig == lastBoardSig) {
+            if (System.currentTimeMillis() - stuckSinceMs < 8000L) return true.also { delay(500L) }
+            updateStatus("⚠ Ván này bí rồi. Bạn bấm chơi lại màn này rồi bấm Chạy nhé, bot đã nhớ các lá vừa lật!")
+            return false
+        }
+        stuckSig = ""
 
         return when (val move = solver.chooseNextMove(board)) {
             is BotMove.Drag -> {
                 val retry = if (move.attempt > 0) " (thử lại ${move.attempt})" else ""
-                updateStatus(move.description + retry)
+                updateStatus((if (solver.solved) "🎯 " else "") + move.description + retry)
                 if (move.preferTap) {
                     acc.performTap(move.startX, move.startY)
                 } else {
@@ -459,7 +493,7 @@ class BotForegroundService : Service() {
             }
 
             is BotMove.Tap -> {
-                updateStatus(move.description)
+                updateStatus((if (solver.solved) "🎯 " else "") + move.description)
                 acc.performTap(move.x, move.y)
                 delay(SETTLE_MS)
                 true
@@ -477,7 +511,14 @@ class BotForegroundService : Service() {
 
             is BotMove.Stuck -> {
                 updateStatus("⚠ ${move.reason}")
-                false
+                if (solver.worthReplaying) {
+                    // Wait for the game's own window, which offers to play the level again
+                    stuckSig = lastBoardSig
+                    stuckSinceMs = System.currentTimeMillis()
+                    true
+                } else {
+                    false
+                }
             }
         }
     }
