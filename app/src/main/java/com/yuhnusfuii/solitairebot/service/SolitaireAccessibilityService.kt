@@ -6,11 +6,13 @@ import android.accessibilityservice.GestureDescription.StrokeDescription
 import android.graphics.Bitmap
 import android.graphics.Path
 import android.os.Build
+import android.os.SystemClock
 import android.view.Display
 import android.view.accessibility.AccessibilityEvent
 import androidx.annotation.RequiresApi
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.coroutines.resume
 
 class SolitaireAccessibilityService : AccessibilityService() {
@@ -43,7 +45,7 @@ class SolitaireAccessibilityService : AccessibilityService() {
         val path = Path().apply { moveTo(x, y) }
         val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs)
         val gesture = GestureDescription.Builder().addStroke(stroke).build()
-        return dispatchGestureSuspend(gesture)
+        return dispatchGestureSuspend(gesture, durationMs)
     }
 
     /**
@@ -59,14 +61,14 @@ class SolitaireAccessibilityService : AccessibilityService() {
         holdMs: Long = 320L
     ): Boolean {
         val press = StrokeDescription(dot(startX, startY), 0L, 60L, true)
-        if (!dispatchGestureSuspend(gestureOf(press))) return false
+        if (!dispatchGestureSuspend(gestureOf(press), 60L)) return false
         val path = Path().apply {
             moveTo(startX, startY)
             lineTo(endX, endY)
         }
         val move = press.continueStroke(path, 0L, durationMs, true)
-        if (!dispatchGestureSuspend(gestureOf(move))) return false
-        return dispatchGestureSuspend(gestureOf(move.continueStroke(dot(endX, endY), 0L, holdMs, false)))
+        if (!dispatchGestureSuspend(gestureOf(move), durationMs)) return false
+        return dispatchGestureSuspend(gestureOf(move.continueStroke(dot(endX, endY), 0L, holdMs, false)), holdMs)
     }
 
     private fun dot(x: Float, y: Float) = Path().apply { moveTo(x, y) }
@@ -76,15 +78,19 @@ class SolitaireAccessibilityService : AccessibilityService() {
     /** Screenshot that needs no MediaProjection (Android 11+), or null when it is not available. */
     suspend fun screenshot(): Bitmap? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
-        // Android rate-limits screenshots (about 3 per second)
+        // Android refuses a screenshot within 333 ms of the previous one. Waiting for exactly that long
+        // is much quicker than being refused and starting over.
         repeat(3) {
-            val (bitmap, error) = screenshotOnce()
+            delay((lastShotAt + SHOT_INTERVAL_MS - SystemClock.uptimeMillis()).coerceIn(0L, SHOT_INTERVAL_MS))
+            lastShotAt = SystemClock.uptimeMillis()
+            val (bitmap, error) = withTimeoutOrNull(2000L) { screenshotOnce() } ?: return null
             if (bitmap != null) return bitmap
             if (error != ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT) return null
-            delay(350L)
         }
         return null
     }
+
+    private var lastShotAt = 0L
 
     @RequiresApi(Build.VERSION_CODES.R)
     private suspend fun screenshotOnce(): Pair<Bitmap?, Int> = suspendCancellableCoroutine { cont ->
@@ -109,7 +115,11 @@ class SolitaireAccessibilityService : AccessibilityService() {
         }
     }
 
-    private suspend fun dispatchGestureSuspend(gesture: GestureDescription): Boolean {
+    /** Gives up waiting if Android never reports back, which would freeze the bot for good. */
+    private suspend fun dispatchGestureSuspend(gesture: GestureDescription, durationMs: Long): Boolean =
+        withTimeoutOrNull(durationMs + 1500L) { dispatchOnce(gesture) } ?: false
+
+    private suspend fun dispatchOnce(gesture: GestureDescription): Boolean {
         return suspendCancellableCoroutine { cont ->
             val dispatched = dispatchGesture(
                 gesture,
@@ -131,6 +141,8 @@ class SolitaireAccessibilityService : AccessibilityService() {
     }
 
     companion object {
+        private const val SHOT_INTERVAL_MS = 340L
+
         @Volatile
         var instance: SolitaireAccessibilityService? = null
             private set

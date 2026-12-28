@@ -12,6 +12,7 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.content.res.ColorStateList
 import android.graphics.PixelFormat
+import android.graphics.Rect
 import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Handler
@@ -33,6 +34,7 @@ import com.yuhnusfuii.solitairebot.engine.PixelImage
 import com.yuhnusfuii.solitairebot.engine.SolitaireSolver
 import com.yuhnusfuii.solitairebot.model.BoardState
 import com.yuhnusfuii.solitairebot.model.BotMove
+import com.yuhnusfuii.solitairebot.model.Popup
 import com.yuhnusfuii.solitairebot.ui.MainActivity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -71,6 +73,7 @@ class BotForegroundService : Service() {
     private var speedIndex = 1 // 0=Slow, 1=Normal, 2=Fast
     private var nonGameStreak = 0
     private var blindStreak = 0
+    private var lostStreak = 0
     private var dragPatienceMs = 0L
     private var unreadableStreak = 0
     private var lastBoardSig = ""
@@ -177,7 +180,8 @@ class BotForegroundService : Service() {
 
     /**
      * Waits until two consecutive reads agree, so a card in flight is never taken for a real
-     * position. Returns the last read after the timeout.
+     * position. One read is enough if it shows what the last move had to lead to. Returns the last
+     * read after the timeout.
      */
     private suspend fun readSettledBoard(preferScreenshot: Boolean): BoardState? {
         var previous: BoardState? = null
@@ -185,6 +189,8 @@ class BotForegroundService : Service() {
         repeat(9) {
             val board = readBoard(preferScreenshot) ?: return previous
             if (!board.isGameScreen) return board
+            // Exactly what the last move had to produce: no need for a second look
+            if (solver.isExpected(board)) return board
             val same = previous?.stateSignature() == board.stateSignature()
             usable = if (same) usable + 1 else 0
             // A stable but inconsistent read gets a few more chances
@@ -308,6 +314,7 @@ class BotForegroundService : Service() {
         nonGameStreak = 0
         blindStreak = 0
         unreadableStreak = 0
+        lostStreak = 0
         lastBoardSig = ""
         botLoopJob?.cancel()
         lastAdActionTimeMs = 0L
@@ -369,12 +376,29 @@ class BotForegroundService : Service() {
         // Smart ad / popup handling: never spam-tap ad content
         if (!board.isGameScreen) {
             nonGameStreak++
+            solver.onInterrupted()
+            if (board.popup == Popup.NO_MOVES) {
+                // Seen twice in a row, so it is not just something flying by
+                if (++lostStreak >= 2) {
+                    updateStatus("🃏 Game báo hết nước đi, ván này thua rồi. Mở ván mới rồi bấm Chạy nhé!")
+                    return false
+                }
+                delay(500L)
+                return true
+            }
+            lostStreak = 0
+            if (board.popup == Popup.DIALOG && nonGameStreak < 6) {
+                // The game's own window (such as "Ad break: loading") mostly goes away by itself
+                updateStatus("⏳ Game đang hiện bảng thông báo, chờ một chút... ($nonGameStreak)")
+                delay(1100L)
+                return true
+            }
             val now = System.currentTimeMillis()
             if (nonGameStreak >= 2 && now - lastAdActionTimeMs >= 3500L) {
                 lastAdActionTimeMs = now
                 // 1) Try locating a crisp top-right / top-left X close icon first
                 val frame = grabber.grab()
-                val closeBtn = frame?.let { AdDetector.findCloseButton(it) }
+                val closeBtn = frame?.let { AdDetector.findCloseButton(it, overlayArea()) }
                 frame?.recycle()
                 if (closeBtn != null) {
                     updateStatus("📺 Thấy nút đóng QC, đang đóng...")
@@ -392,6 +416,7 @@ class BotForegroundService : Service() {
         }
 
         // Back on the game screen
+        lostStreak = 0
         if (nonGameStreak > 0) {
             nonGameStreak = 0
             updateStatus("✓ Đã qua quảng cáo, tiếp tục chơi!")
@@ -455,6 +480,12 @@ class BotForegroundService : Service() {
                 false
             }
         }
+    }
+
+    private fun overlayArea(): Rect? = overlayView?.let { view ->
+        val at = IntArray(2)
+        view.getLocationOnScreen(at)
+        Rect(at[0], at[1], at[0] + view.width, at[1] + view.height)
     }
 
     private fun updateStatus(text: String) {

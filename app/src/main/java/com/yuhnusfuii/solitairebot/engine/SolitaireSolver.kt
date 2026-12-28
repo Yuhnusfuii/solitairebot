@@ -41,6 +41,10 @@ class SolitaireSolver(private val samples: Int = 1000, private val seed: Int = 1
     private var idleMoves = 0
     private var rescues = MAX_RESCUES
     private var progress = Int.MIN_VALUE
+    /** The table as it should look once the last move has gone through. */
+    private val next = KlondikeTable()
+    private var hasNext = false
+    private var interrupted = false
 
     fun reset() {
         table.n = 0
@@ -57,14 +61,44 @@ class SolitaireSolver(private val samples: Int = 1000, private val seed: Int = 1
         idleMoves = 0
         rescues = MAX_RESCUES
         progress = Int.MIN_VALUE
+        hasNext = false
+        interrupted = false
+    }
+
+    /**
+     * Whether [board] is exactly what the last move had to lead to, so that there is no need to look
+     * twice. Never true while the move uncovers a card not seen before.
+     */
+    fun isExpected(board: BoardState): Boolean {
+        if (!hasNext || !board.isGameScreen || board.unreadable) return false
+        val t = next
+        val top = if (t.p > 0) t.deck[t.p - 1] else NONE
+        if (top != (board.wasteCard?.let(::id) ?: NONE) || board.hasStock != t.p < t.n) return false
+        if (Suit.entries.any { t.found[it.ordinal] != board.foundationRankFor(it) }) return false
+        return board.columns.withIndex().all { (i, c) ->
+            c.hiddenCount == t.hid[i] && c.hiddenCount + c.cards.size == t.len[i] &&
+                c.cards.withIndex().all { (k, card) -> t.col[i][t.hid[i] + k] == id(card) }
+        }
+    }
+
+    /** An ad or a popup swallowed the last touch, so a missing reaction is not the move's fault. */
+    fun onInterrupted() {
+        interrupted = true
     }
 
     fun chooseNextMove(board: BoardState): BotMove {
         if (!board.isGameScreen) return BotMove.Wait("Chưa thấy màn hình game Solitaire")
         if (board.foundations.all { it != null && it.rank == 13 }) return BotMove.GameWon
 
+        hasNext = false
         observe(board)
         if (stockFails >= 6) return BotMove.Stuck("Bấm rút bài nhưng game không phản hồi")
+
+        // Aces and twos are never needed on the tableau, and one lying ready is not worth walking past
+        movesOf(table).firstOrNull {
+            it.card >= 0 && it.card % 13 <= 1 && signature(it) !in banned &&
+                (it.kind == Kind.TABLEAU_TO_FOUNDATION || (it.kind == Kind.DECK_TO_FOUNDATION && it.src == table.p - 1))
+        }?.let { return play(board, it) }
 
         // On the way to a stock card chosen earlier: nothing new to think about until it shows up
         val top = if (table.p > 0) table.deck[table.p - 1] else -1
@@ -110,8 +144,12 @@ class SolitaireSolver(private val samples: Int = 1000, private val seed: Int = 1
     private fun observe(board: BoardState) {
         val previous = lastBoard
         val changed = previous == null || previous.stateSignature() != board.stateSignature()
+        val excused = interrupted
+        interrupted = false
         if (!changed) {
-            if (lastSig == STOCK) {
+            if (excused) {
+                // Same position as before the interruption: simply do it again
+            } else if (lastSig == STOCK) {
                 stockFails++
             } else if (lastSig.isNotEmpty() && ++attempt >= MAX_ATTEMPTS) {
                 banned += lastSig
@@ -298,8 +336,6 @@ class SolitaireSolver(private val samples: Int = 1000, private val seed: Int = 1
 
     private fun pick(moves: List<Move>): Move? {
         if (moves.size <= 1) return moves.firstOrNull()
-        // Aces and twos are never needed on the tableau
-        moves.firstOrNull { it.kind == Kind.TABLEAU_TO_FOUNDATION && it.card % 13 <= 1 }?.let { return it }
 
         val unseen = (0 until 52).filter { c -> !isOpen(c, -1) && (0 until table.n).none { table.deck[it] == c } }.toIntArray()
         var field = moves.indices.toList()
@@ -307,7 +343,7 @@ class SolitaireSolver(private val samples: Int = 1000, private val seed: Int = 1
         val bias = FloatArray(moves.size) { i ->
             val m = moves[i]
             val quiet = m.kind == Kind.TABLEAU && !(m.at == table.hid[m.src] && m.at > 0)
-            if (quiet || m.kind == Kind.FOUNDATION_TO_TABLEAU) -0.01f else 0f
+            (if (quiet || m.kind == Kind.FOUNDATION_TO_TABLEAU) -0.01f else 0f) - drawCost(m)
         }
         val total = FloatArray(moves.size)
         var done = 0
@@ -322,6 +358,19 @@ class SolitaireSolver(private val samples: Int = 1000, private val seed: Int = 1
             if (field.size == 1) break
         }
         return moves[field[0]]
+    }
+
+    /** Drawing takes time, and going through the pile again costs points: only do it for a real gain. */
+    private fun drawCost(m: Move): Float {
+        if (m.kind != Kind.DRAW && m.kind != Kind.DECK_TO_TABLEAU && m.kind != Kind.DECK_TO_FOUNDATION) return 0f
+        var at = table.p
+        var cost = 0f
+        do {
+            if (m.kind != Kind.DRAW && at - 1 == m.src) break
+            cost += if (at >= table.n) RECYCLE_COST else DRAW_COST
+            at = table.drawn(at)
+        } while (m.kind != Kind.DRAW && at != table.p)
+        return cost
     }
 
     private fun <T> java.util.stream.Stream<T>.toList0(): List<T> = collect(java.util.stream.Collectors.toList())
@@ -374,6 +423,9 @@ class SolitaireSolver(private val samples: Int = 1000, private val seed: Int = 1
         if (sig != lastSig) attempt = 0
         lastSig = sig
         val name = label(m.card)
+        next.copyFrom(table)
+        apply(next, m)
+        hasNext = true
 
         val card: DetectedCard = when (m.kind) {
             Kind.TABLEAU, Kind.TABLEAU_TO_FOUNDATION -> board.columns[m.src].cards.first { id(it) == m.card }
@@ -411,6 +463,9 @@ class SolitaireSolver(private val samples: Int = 1000, private val seed: Int = 1
 
     private fun draw(board: BoardState, wanted: Int): BotMove {
         lastSig = STOCK
+        next.copyFrom(table)
+        next.p = next.drawn(next.p)
+        hasNext = true
         val why = if (wanted >= 0) "Rút bài (tìm ${label(wanted)})" else "Rút bài"
         return BotMove.Tap(board.stockRect.centerX, board.stockRect.centerY, why, STOCK)
     }
@@ -433,5 +488,8 @@ class SolitaireSolver(private val samples: Int = 1000, private val seed: Int = 1
         const val MAX_IDLE = 60
         const val MAX_POSITIONS = 5000
         const val MAX_RESCUES = 3
+        // As shares of a won game; higher values save more draws but lose games
+        const val DRAW_COST = 0.0007f
+        const val RECYCLE_COST = 0.004f
     }
 }

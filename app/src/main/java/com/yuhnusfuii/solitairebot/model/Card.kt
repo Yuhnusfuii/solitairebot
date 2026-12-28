@@ -60,6 +60,16 @@ data class TableauColumn(
     val isEmpty: Boolean get() = hiddenCount == 0 && cards.isEmpty()
 }
 
+/** What covers the table when the board itself cannot be read. */
+enum class Popup {
+    /** Nothing of the game is visible: an ad or another app. */
+    NONE,
+    /** One of the game's own windows in front of the darkened table. */
+    DIALOG,
+    /** The game declared the deal lost ("NO MOVES!" / "OH NO!"). */
+    NO_MOVES
+}
+
 data class BoardState(
     val foundations: List<DetectedCard?>, // 4 piles
     val foundationRects: List<PileRect>,
@@ -74,7 +84,9 @@ data class BoardState(
     /** Something on the board could not be read consistently (animation, overlay, misread glyph). */
     val unreadable: Boolean = false,
     /** How many waste cards are visible side by side (0..3). */
-    val wasteFan: Int = if (wasteCard == null) 0 else 1
+    val wasteFan: Int = if (wasteCard == null) 0 else 1,
+    /** Only meaningful when [isGameScreen] is false. */
+    val popup: Popup = Popup.NONE
 ) {
     fun foundationRankFor(suit: Suit): Int {
         var best = 0

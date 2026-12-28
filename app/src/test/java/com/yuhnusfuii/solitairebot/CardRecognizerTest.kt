@@ -2,6 +2,7 @@ package com.yuhnusfuii.solitairebot
 
 import com.yuhnusfuii.solitairebot.engine.CardRecognizer
 import com.yuhnusfuii.solitairebot.engine.PixelImage
+import com.yuhnusfuii.solitairebot.model.Popup
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -44,6 +45,20 @@ class CardRecognizerTest {
     fun scorePopupOverACardIsNotTrusted() =
         // "+25" covers the jack of clubs
         assertTrue(CardRecognizer().recognize(TestImages.resource("popup.png")).unreadable)
+
+    @Test
+    fun tellsALostDealFromAnAd() {
+        // From the third video, where the bot took the "no moves" window for an ad and pressed BACK
+        val expected = mapOf(
+            "no_moves.jpg" to Popup.NO_MOVES, "oh_no.jpg" to Popup.NO_MOVES,
+            "ad_break.jpg" to Popup.DIALOG, "ad.jpg" to Popup.NONE
+        )
+        for ((file, popup) in expected) {
+            val board = CardRecognizer().recognize(TestImages.resource(file))
+            assertFalse(file, board.isGameScreen)
+            assertEquals(file, popup, board.popup)
+        }
+    }
 
     @Test
     fun plainScreenIsNotTheGame() {

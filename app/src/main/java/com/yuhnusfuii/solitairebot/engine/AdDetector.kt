@@ -3,6 +3,7 @@ package com.yuhnusfuii.solitairebot.engine
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.PointF
+import android.graphics.Rect
 import kotlin.math.abs
 
 /**
@@ -15,8 +16,10 @@ object AdDetector {
      * Checks top-right then top-left corners for a compact, high-contrast circular/square
      * close button (e.g. white X on dark circle, or dark X on light circle).
      * Returns the tap center if found with strong confidence, or null otherwise.
+     *
+     * @param ignore area covered by the bot's own panel, whose buttons look just like close buttons
      */
-    fun findCloseButton(bitmap: Bitmap): PointF? {
+    fun findCloseButton(bitmap: Bitmap, ignore: Rect? = null): PointF? {
         val w = bitmap.width
         val h = bitmap.height
         if (w < 200 || h < 300) return null
@@ -28,8 +31,8 @@ object AdDetector {
         val leftZone = intArrayOf((w * 0.025f).toInt(), (w * 0.15f).toInt())
 
         // Prefer top-right first (most common ad close button position)
-        findCrossInCorner(bitmap, rightZone[0], topY, rightZone[1], bottomY)?.let { return it }
-        findCrossInCorner(bitmap, leftZone[0], topY, leftZone[1], bottomY)?.let { return it }
+        findCrossInCorner(bitmap, rightZone[0], topY, rightZone[1], bottomY, ignore)?.let { return it }
+        findCrossInCorner(bitmap, leftZone[0], topY, leftZone[1], bottomY, ignore)?.let { return it }
         return null
     }
 
@@ -42,7 +45,8 @@ object AdDetector {
         x0: Int,
         y0: Int,
         x1: Int,
-        y1: Int
+        y1: Int,
+        ignore: Rect?
     ): PointF? {
         val r = 18 // half-size of close button candidate (~36px icon)
         if (x1 - x0 < r * 2 + 4 || y1 - y0 < r * 2 + 4) return null
@@ -55,6 +59,10 @@ object AdDetector {
         while (cy <= y1 - r) {
             var cx = x0 + r
             while (cx <= x1 - r) {
+                if (ignore != null && ignore.contains(cx, cy)) {
+                    cx += 8
+                    continue
+                }
                 val centerLum = luminance(bitmap.getPixel(cx, cy))
                 // Sample ring around center to get local button background luminance
                 val ring = intArrayOf(

@@ -3,6 +3,7 @@ package com.yuhnusfuii.solitairebot.engine
 import com.yuhnusfuii.solitairebot.model.BoardState
 import com.yuhnusfuii.solitairebot.model.DetectedCard
 import com.yuhnusfuii.solitairebot.model.PileRect
+import com.yuhnusfuii.solitairebot.model.Popup
 import com.yuhnusfuii.solitairebot.model.Suit
 import com.yuhnusfuii.solitairebot.model.TableauColumn
 import kotlin.math.abs
@@ -55,7 +56,7 @@ class CardRecognizer {
             return BoardState(
                 List(4) { null }, foundationRects, null, wasteRect, false, stockRect,
                 colRects.mapIndexed { i, r -> TableauColumn(i, 0, emptyList(), r) },
-                w, h, isGameScreen = false
+                w, h, isGameScreen = false, popup = popupOn(img)
             )
         }
 
@@ -94,6 +95,21 @@ class CardRecognizer {
             }
         }
         return green >= total * 0.8f
+    }
+
+    /** The game darkens the table behind its own windows; an ad covers it completely. */
+    private fun popupOn(img: PixelImage): Popup {
+        fun share(y: Float, x0: Float, x1: Float, test: (Int) -> Boolean): Float =
+            (0..20).count { test(img[(img.width * (x0 + (x1 - x0) * it / 20f)).toInt(), (img.height * y).toInt()]) } / 21f
+
+        val table = (0..6).map { share(0.70f + it * 0.02f, 0.03f, 0.75f, ::isDarkFelt) }
+        if (table.average() < 0.85) return Popup.NONE
+        // "NO MOVES!" on a golden ribbon across the screen...
+        if ((0..8).count { share(0.40f + it * 0.01f, 0.18f, 0.82f, ::isGold) >= 0.7f } >= 2) return Popup.NO_MOVES
+        // ...followed by "OH NO!" with a green button above a blue one
+        val green = (0..12).any { share(0.36f + it * 0.01f, 0.30f, 0.70f, ::isGreenButton) >= 0.8f }
+        val blue = (0..12).any { share(0.46f + it * 0.01f, 0.30f, 0.70f, ::isBlueButton) >= 0.8f }
+        return if (green && blue) Popup.NO_MOVES else Popup.DIALOG
     }
 
     private fun hasDuplicates(board: BoardState): Boolean {
@@ -418,6 +434,14 @@ class CardRecognizer {
     private fun blue(p: Int) = p and 0xFF
 
     private fun isFelt(p: Int) = green(p) > 90 && green(p) > red(p) + 40 && green(p) > blue(p) + 20
+
+    private fun isDarkFelt(p: Int) = green(p) in 50..130 && red(p) < 25 && green(p) > blue(p) + 15
+
+    private fun isGold(p: Int) = red(p) > 180 && green(p) in 110..235 && blue(p) < 110 && red(p) > blue(p) + 100
+
+    private fun isGreenButton(p: Int) = green(p) > 130 && green(p) > red(p) + 60 && green(p) > blue(p) + 50
+
+    private fun isBlueButton(p: Int) = blue(p) > 225 && green(p) > 150 && red(p) < 140
 
     private fun isCardFace(p: Int) =
         red(p) > 190 && green(p) > 200 && blue(p) > 215 && abs(red(p) - blue(p)) < 60

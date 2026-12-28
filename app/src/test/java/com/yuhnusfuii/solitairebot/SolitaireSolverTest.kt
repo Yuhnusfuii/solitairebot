@@ -109,6 +109,59 @@ class SolitaireSolverTest {
     }
 
     @Test
+    fun solver_doesNotWalkPastAnAceOnTheWaste() {
+        // From the third video: A♦ lay open on the waste and the bot kept drawing, twice around
+        var seen = 0
+        for (seed in 0 until 25) {
+            val sim = KlondikeSim(seed, 3)
+            val solver = SolitaireSolver(60)
+            var steps = 0
+            while (!sim.won && steps++ < 400) {
+                val board = sim.board()
+                val top = board.wasteCard
+                val move = solver.chooseNextMove(board)
+                if (top != null && top.rank <= 2 && board.foundationRankFor(top.suit) == top.rank - 1) {
+                    seen++
+                    assertTrue("deal $seed: $move with ${top.shortLabel()} open", move is BotMove.Drag)
+                }
+                sim.apply((move as? BotMove.Drag)?.signature ?: (move as? BotMove.Tap)?.signature ?: break)
+            }
+        }
+        assertTrue("$seen", seen > 25)
+    }
+
+    @Test
+    fun solver_knowsWhatTheBoardShouldLookLikeNext() {
+        var known = 0
+        var moves = 0
+        for (seed in 0 until 25) {
+            val sim = KlondikeSim(seed, 3)
+            val solver = SolitaireSolver(60)
+            var steps = 0
+            while (!sim.won && steps++ < 400) {
+                val before = sim.board()
+                val move = solver.chooseNextMove(before)
+                assertFalse("nothing happened yet", solver.isExpected(before))
+                sim.apply((move as? BotMove.Drag)?.signature ?: (move as? BotMove.Tap)?.signature ?: break)
+                moves++
+                if (solver.isExpected(sim.board())) known++
+            }
+        }
+        // The rest uncovers cards never seen before, which always get a second look
+        assertTrue("$known of $moves", known > moves / 2)
+    }
+
+    @Test
+    fun solver_doesNotBlameAMoveForAnAd() {
+        val solver = SolitaireSolver()
+        val tries = List(8) {
+            solver.onInterrupted()
+            solver.chooseNextMove(aceBoard()) as BotMove.Drag
+        }
+        assertTrue(tries.all { it.attempt == 0 && it.preferTap })
+    }
+
+    @Test
     fun solver_playsOnlyLegalMovesAndWins() {
         // KlondikeSim throws on any illegal move. Fixed deals, so the result is reproducible.
         val one = KlondikeSim.winRate(40, drawCount = 1) { SolitaireSolver(100)::chooseNextMove }
