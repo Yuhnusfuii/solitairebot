@@ -1,5 +1,6 @@
 package com.yuhnusfuii.solitairebot
 
+import com.yuhnusfuii.solitairebot.engine.CardRecognizer
 import com.yuhnusfuii.solitairebot.engine.SolitaireSolver
 import com.yuhnusfuii.solitairebot.model.BoardState
 import com.yuhnusfuii.solitairebot.model.BotMove
@@ -9,7 +10,9 @@ import com.yuhnusfuii.solitairebot.model.Suit
 import com.yuhnusfuii.solitairebot.model.TableauColumn
 import com.yuhnusfuii.solitairebot.update.AppUpdater
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
 
 class SolitaireSolverTest {
@@ -108,8 +111,30 @@ class SolitaireSolverTest {
     @Test
     fun solver_playsOnlyLegalMovesAndWins() {
         // KlondikeSim throws on any illegal move. Fixed deals, so the result is reproducible.
-        val rate = KlondikeSim.winRate(60, drawCount = 1) { SolitaireSolver()::chooseNextMove }
-        assertTrue("draw-1 win rate $rate", rate >= 0.5)
-        KlondikeSim.winRate(30, drawCount = 3) { SolitaireSolver()::chooseNextMove }
+        val one = KlondikeSim.winRate(40, drawCount = 1) { SolitaireSolver(100)::chooseNextMove }
+        assertTrue("draw-1 win rate $one", one >= 0.5)
+        val three = KlondikeSim.winRate(80, drawCount = 3) { SolitaireSolver(100)::chooseNextMove }
+        assertTrue("draw-3 win rate $three", three >= 0.25)
+    }
+
+    @Test
+    fun solver_playsOnWhereTheOldOneGaveUp() {
+        // From the second video: v1.4.0 claimed there was no move left, with 8♥ ready for 9♣
+        val board = CardRecognizer().recognize(TestImages.resource("midgame.png"))
+        val solver = SolitaireSolver()
+        // It may look through the stock first, but has to come back for the card
+        var next = board
+        repeat(30) { i ->
+            val move = solver.chooseNextMove(next)
+            assertFalse("$move", move is BotMove.Stuck)
+            if (move is BotMove.Drag) {
+                assertTrue("$move", move.preferTap && move.description.startsWith("8♥ → 9♣"))
+                return
+            }
+            // A pile of other cards that fit nowhere, then the eight again
+            val other = DetectedCard(12, if (i % 2 == 0) Suit.SPADES else Suit.CLUBS, 700f, 475f, 390f, 560f)
+            next = if (i % 9 == 8) board else board.copy(wasteCard = other)
+        }
+        fail("never played 8♥")
     }
 }

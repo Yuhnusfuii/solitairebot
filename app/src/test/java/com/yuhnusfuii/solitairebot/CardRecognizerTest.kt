@@ -4,9 +4,10 @@ import com.yuhnusfuii.solitairebot.engine.CardRecognizer
 import com.yuhnusfuii.solitairebot.engine.PixelImage
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
-/** Frames of the real game (1080x2400). */
+/** Frames of the real game at different resolutions. */
 class CardRecognizerTest {
 
     private fun signature(img: PixelImage): String {
@@ -17,15 +18,32 @@ class CardRecognizerTest {
 
     @Test
     fun readsFreshDeal() = assertEquals(
-        "F[_,_,_,_]W[_]S[1]T[0:A♥|1:2♠|2:9♦|3:5♥|4:3♥|5:A♠|6:8♠]",
+        "F[_,_,_,_]W[_/0]S[1]T[0:A♥|1:2♠|2:9♦|3:5♥|4:3♥|5:A♠|6:8♠]",
         signature(TestImages.resource("deal.jpg"))
     )
 
     @Test
     fun readsFoundationAndEmptyColumn() = assertEquals(
-        "F[A♥,_,_,_]W[_]S[1]T[0:|1:2♠|2:9♦|3:5♥|4:3♥|5:A♠|6:8♠]",
+        "F[A♥,_,_,_]W[_/0]S[1]T[0:|1:2♠|2:9♦|3:5♥|4:3♥|5:A♠|6:8♠]",
         signature(TestImages.resource("after_ace.jpg"))
     )
+
+    @Test
+    fun readsMidGameWithFannedWaste() = assertEquals(
+        "F[5♥,2♠,2♦,2♣]W[8♥/3]S[1]T[0:|0:|2:9♦,8♠,7♦|2:J♣|0:5♠|4:9♣|4:Q♥,J♠]",
+        signature(TestImages.resource("midgame.png"))
+    )
+
+    @Test
+    fun readsLongRunsAndEmptyStock() = assertEquals(
+        "F[7♥,2♠,3♦,4♣]W[10♣/3]S[0]T[0:K♣,Q♥,J♠|0:|2:9♦,8♠,7♦,6♣|1:6♠|0:5♠,4♦|4:9♣,8♥,7♣,6♦|3:Q♦,J♣,10♥]",
+        signature(TestImages.resource("long_runs.png"))
+    )
+
+    @Test
+    fun scorePopupOverACardIsNotTrusted() =
+        // "+25" covers the jack of clubs
+        assertTrue(CardRecognizer().recognize(TestImages.resource("popup.png")).unreadable)
 
     @Test
     fun plainScreenIsNotTheGame() {

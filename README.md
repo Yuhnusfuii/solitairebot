@@ -21,6 +21,11 @@ Bot tự động chơi game **Klondike Solitaire** trên Android (không cần r
 - **0.5x / 1x / 2x**: Đổi tốc độ thao tác.
 - **✕**: Đóng bảng nổi.
 
+## Cách bot chơi
+- Bot **chạm** vào lá bài để game tự đưa tới chỗ hợp lệ, chỉ kéo khi có nhiều chỗ để chọn hoặc khi chạm không ăn.
+- Bot nhớ thứ tự chồng bài rút (rút 1 hoặc 3 lá) và chơi thử hàng trăm ván giả lập trước mỗi nước để chọn nước tốt nhất. Vì vậy đôi khi nó rút xem hết bài trước rồi mới đi.
+- Không phải ván nào cũng thắng được, nhất là khi rút 3 lá.
+
 ## Khi đang quay màn hình
 Android chỉ cho một ứng dụng chụp màn hình tại một thời điểm, nên trình quay màn hình sẽ ngắt quyền chụp của bot. Từ v1.4.0 (Android 11 trở lên) bot tự chuyển sang chụp qua **Trợ năng** và chơi tiếp. Nếu bot báo *Mất quyền chụp màn hình*, hãy tắt rồi bật lại Trợ năng cho Solitaire Bot.
 

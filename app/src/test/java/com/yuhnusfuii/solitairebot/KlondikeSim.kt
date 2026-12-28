@@ -28,7 +28,8 @@ class KlondikeSim(seed: Int, private val drawCount: Int) {
         return BoardState(
             Suit.entries.map { s -> found[s.ordinal].takeIf { it > 0 }?.let { d(C(it, s)) } }, List(4) { r },
             waste.lastOrNull()?.let(::d), r, stock.isNotEmpty(), r,
-            (0 until 7).map { TableauColumn(it, hidden[it].size, up[it].map(::d), r) }, 1080, 2400
+            (0 until 7).map { TableauColumn(it, hidden[it].size, up[it].map(::d), r) }, 1080, 2400,
+            wasteFan = minOf(3, waste.size)
         )
     }
 

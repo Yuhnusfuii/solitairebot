@@ -72,7 +72,9 @@ data class BoardState(
     val screenHeight: Int,
     val isGameScreen: Boolean = true,
     /** Something on the board could not be read consistently (animation, overlay, misread glyph). */
-    val unreadable: Boolean = false
+    val unreadable: Boolean = false,
+    /** How many waste cards are visible side by side (0..3). */
+    val wasteFan: Int = if (wasteCard == null) 0 else 1
 ) {
     fun foundationRankFor(suit: Suit): Int {
         var best = 0
@@ -103,7 +105,7 @@ data class BoardState(
         val cols = columns.joinToString("|") { col ->
             "${col.hiddenCount}:" + col.cards.joinToString(",") { it.shortLabel() }
         }
-        return "F[$f]W[$w]S[$s]T[$cols]"
+        return "F[$f]W[$w/$wasteFan]S[$s]T[$cols]"
     }
 
     fun summary(): String {

@@ -6,8 +6,10 @@ import com.yuhnusfuii.solitairebot.model.PileRect
 import com.yuhnusfuii.solitairebot.model.Suit
 import com.yuhnusfuii.solitairebot.model.TableauColumn
 import kotlin.math.abs
+import kotlin.math.ceil
 import kotlin.math.ln
 import kotlin.math.max
+import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
 /**
@@ -30,7 +32,8 @@ class CardRecognizer {
     private val tableauLimitNorm = 0.80f
 
     private class Header(val top: Int, val inkTop: Int, val inkBottom: Int, val isRed: Boolean)
-    private class Mask(val w: Int, val h: Int, val on: BooleanArray)
+    /** Ink coverage (0..1) per pixel; soft edges keep small glyphs distinguishable. */
+    private class Mask(val w: Int, val h: Int, val ink: FloatArray)
     private class SuitGuess(val suit: Suit, val margin: Float)
     private class PileRead(val cards: List<DetectedCard>, val ok: Boolean)
 
@@ -63,7 +66,7 @@ class CardRecognizer {
             read.cards.lastOrNull()
         }
 
-        val waste = readWaste(img, wasteRect, cw)
+        val (waste, fan) = readWaste(img, wasteRect, cw)
         readable = readable && waste.ok
 
         val columns = colRects.mapIndexed { i, r ->
@@ -76,7 +79,7 @@ class CardRecognizer {
             foundations, foundationRects, waste.cards.lastOrNull(), wasteRect,
             purpleRatio(img, stockRect) > 0.30f, stockRect, columns, w, h
         )
-        return board.copy(unreadable = !readable || hasDuplicates(board))
+        return board.copy(unreadable = !readable || hasDuplicates(board), wasteFan = if (board.wasteCard == null) 0 else fan)
     }
 
     /** The narrow felt gutters between columns are visible on every board, however long the columns are. */
@@ -117,12 +120,17 @@ class CardRecognizer {
     }
 
     /** The playable waste card is the rightmost one; the cards fanned beneath it stick out to the left. */
-    private fun readWaste(img: PixelImage, rect: PileRect, cw: Float): PileRead {
+    private fun readWaste(img: PixelImage, rect: PileRect, cw: Float): Pair<PileRead, Int> {
+        fun white(x: Int) = faceRatio(img, x.toFloat(), x + 1f, rect.top + cw * 0.15f, rect.bottom - cw * 0.15f) >= 0.6f
         var x = (rect.right + cw * 0.06f).toInt()
         val minX = (rect.left + cw * 0.6f).toInt()
-        while (x > minX && faceRatio(img, x.toFloat(), x + 1f, rect.top + cw * 0.15f, rect.bottom - cw * 0.15f) < 0.6f) x--
-        if (x <= minX) return PileRead(emptyList(), true)
-        return readTopRowCard(img, x + 1 - cw, cw, rect.top, rect.bottom)
+        while (x > minX && !white(x)) x--
+        if (x <= minX) return PileRead(emptyList(), true) to 0
+        val left = x + 1 - cw
+        var fanLeft = (rect.left - cw * 0.06f).toInt()
+        while (fanLeft < left && !white(fanLeft)) fanLeft++
+        val fan = ((left - fanLeft) / (cw * FAN_PITCH)).roundToInt().coerceIn(0, 2) + 1
+        return readTopRowCard(img, left, cw, rect.top, rect.bottom) to fan
     }
 
     private fun readColumn(img: PixelImage, index: Int, rect: PileRect, cw: Float, cardH: Float): Pair<TableauColumn, Boolean> {
@@ -135,9 +143,12 @@ class CardRecognizer {
             return TableauColumn(index, hidden, emptyList(), rect) to (hidden == 0 && face < 0.3f)
         }
         val read = readRun(img, headers, rect, cw)
-        // Without face-down cards the first card must sit exactly at the top of the column
-        val anchored = hidden > 0 || headers[0].top - rect.top < cw * 0.15f
-        return TableauColumn(index, hidden, read.cards, rect) to (read.ok && anchored)
+        // Score popups and flying cards can cover a header. Then the run starts too low for the number
+        // of face-down cards above it, or has a hole in its even spacing.
+        val anchored = headers[0].top - rect.top < hidden * cw * HIDDEN_PITCH + cw * 0.15f
+        val gaps = headers.zipWithNext { a, b -> b.top - a.top }
+        val even = gaps.isEmpty() || gaps.max() - gaps.min() < cw * 0.12f && gaps.max() < cw * 0.6f
+        return TableauColumn(index, hidden, read.cards, rect) to (read.ok && anchored && even)
     }
 
     private fun countHidden(img: PixelImage, rect: PileRect, cw: Float, end: Int): Int {
@@ -230,7 +241,7 @@ class CardRecognizer {
         val cards = headers.mapIndexed { i, hd ->
             val bottom = if (i == n - 1) hd.top + cw * 1.53f else headers[i + 1].top.toFloat()
             val suit = classifySuit(img, hd, rect.left, cw)
-            if (suit.margin < 0.03f) ok = false
+            if (suit.margin < 0.05f) ok = false
             DetectedCard(
                 rank = bestBase - i,
                 suit = suit.suit,
@@ -270,17 +281,7 @@ class CardRecognizer {
             val s = zncc(vec, t.cells) - 0.3f * abs(ln(aspect / t.aspect))
             if (s > out[t.label]) out[t.label] = s
         }
-        // "10" is the only rank made of two glyphs side by side
-        if (hasGap(mask)) {
-            for (r in 1..13) if (r != 10) out[r] *= 0.5f
-            out[10] = max(out[10], 0.8f)
-        }
         return out
-    }
-
-    private fun hasGap(m: Mask): Boolean {
-        if (m.w < m.h * 0.7f) return false
-        return ((m.w * 0.15f).toInt()..(m.w * 0.6f).toInt()).any { x -> (0 until m.h).none { y -> m.on[y * m.w + x] } }
     }
 
     private fun classifySuit(img: PixelImage, hd: Header, left: Float, cw: Float): SuitGuess {
@@ -288,13 +289,18 @@ class CardRecognizer {
         val mask = extract(img, (left + cw * 0.62f).toInt(), hd.inkTop - 2, (left + cw * 0.97f).toInt(), hd.inkBottom + 2, hd.isRed)
             ?: return SuitGuess(options[0], 0f)
         val vec = resample(mask, GlyphTemplates.SUIT_SIZE, GlyphTemplates.SUIT_SIZE)
-        val aspect = mask.w.toFloat() / mask.h
-        val scores = options.map { suit ->
-            GlyphTemplates.suits.filter { it.label == suit }
-                .maxOf { zncc(vec, it.cells) - 0.3f * abs(ln(aspect / it.aspect)) }
+        // Both suits of a colour share most of their shape, so look only at the cells where they differ:
+        // 0 is exactly the first suit, 1 exactly the second
+        val a = GlyphTemplates.suits.first { it.label == options[0] }.cells
+        val b = GlyphTemplates.suits.first { it.label == options[1] }.cells
+        var num = 0f
+        var den = 0f
+        for (i in vec.indices) {
+            num += (vec[i] - a[i]) * (b[i] - a[i])
+            den += (b[i] - a[i]) * (b[i] - a[i])
         }
-        val best = if (scores[0] >= scores[1]) 0 else 1
-        return SuitGuess(options[best], abs(scores[0] - scores[1]))
+        val t = num / den
+        return SuitGuess(if (t < 0.5f) options[0] else options[1], abs(t - 0.5f))
     }
 
     /** Tight ink mask of the window, ignoring specks and fragments of neighbouring artwork. */
@@ -345,22 +351,28 @@ class CardRecognizer {
         if (maxX - minX < 2 || maxY - minY < 2) return null
         val mw = maxX - minX + 1
         val mh = maxY - minY + 1
-        return Mask(mw, mh, BooleanArray(mw * mh) {
-            val l = label[(minY + it / mw) * w + minX + it % mw]
-            l != 0 && sizes[l] >= keep
+        return Mask(mw, mh, FloatArray(mw * mh) {
+            val x = minX + it % mw
+            val y = minY + it / mw
+            val l = label[y * w + x]
+            if (l != 0 && sizes[l] < keep) 0f else coverage(img[x0 + x, y0 + y], red)
         })
     }
 
+    /** Area-weighted scaling, so the result hardly depends on the screen resolution. */
     private fun resample(m: Mask, outW: Int, outH: Int): FloatArray = FloatArray(outW * outH) { i ->
-        val ox = i % outW
-        val oy = i / outW
-        val ys = oy * m.h / outH
-        val ye = max(ys + 1, (oy + 1) * m.h / outH)
-        val xs = ox * m.w / outW
-        val xe = max(xs + 1, (ox + 1) * m.w / outW)
-        var sum = 0
-        for (y in ys until ye) for (x in xs until xe) if (m.on[y * m.w + x]) sum++
-        sum.toFloat() / ((ye - ys) * (xe - xs))
+        val x0 = (i % outW) * m.w / outW.toFloat()
+        val x1 = (i % outW + 1) * m.w / outW.toFloat()
+        val y0 = (i / outW) * m.h / outH.toFloat()
+        val y1 = (i / outW + 1) * m.h / outH.toFloat()
+        var sum = 0f
+        for (y in y0.toInt() until minOf(m.h, ceil(y1).toInt())) {
+            val wy = minOf(y1, y + 1f) - max(y0, y.toFloat())
+            for (x in x0.toInt() until minOf(m.w, ceil(x1).toInt())) {
+                sum += wy * (minOf(x1, x + 1f) - max(x0, x.toFloat())) * m.ink[y * m.w + x]
+            }
+        }
+        sum / ((x1 - x0) * (y1 - y0))
     }
 
     /** Zero-mean normalized cross-correlation: penalizes both missing and extra ink. */
@@ -415,8 +427,17 @@ class CardRecognizer {
 
     private fun isRedInk(p: Int) = red(p) > 160 && red(p) - green(p) > 65 && red(p) - blue(p) > 55
 
+    private fun coverage(p: Int, red: Boolean) =
+        (if (red) (225 - green(p)) / 140f else (225 - red(p)) / 165f).coerceIn(0f, 1f)
+
     // Never greener than blue: shadows on the felt are dark too
     private fun isBlackInk(p: Int) =
         red(p) < 115 && green(p) < 120 && blue(p) < 160 && red(p) + green(p) + blue(p) < 350 &&
             green(p) <= blue(p) + 10
+
+    private companion object {
+        // Distances between overlapping cards, in card widths
+        const val HIDDEN_PITCH = 0.235f
+        const val FAN_PITCH = 0.53f
+    }
 }
