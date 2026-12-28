@@ -125,7 +125,7 @@ class SolitaireSolverTest {
                     seen++
                     assertTrue("deal $seed: $move with ${top.shortLabel()} open", move is BotMove.Drag || solver.solved)
                 }
-                sim.apply((move as? BotMove.Drag)?.signature ?: (move as? BotMove.Tap)?.signature ?: break)
+                if (!sim.play(move)) break
             }
         }
         assertTrue("$seen", seen > 25)
@@ -143,7 +143,7 @@ class SolitaireSolverTest {
                 val before = sim.board()
                 val move = solver.chooseNextMove(before)
                 assertFalse("nothing happened yet", solver.isExpected(before))
-                sim.apply((move as? BotMove.Drag)?.signature ?: (move as? BotMove.Tap)?.signature ?: break)
+                if (!sim.play(move)) break
                 moves++
                 if (solver.isExpected(sim.board())) known++
             }
@@ -180,7 +180,7 @@ class SolitaireSolverTest {
             val move = solver.chooseNextMove(sim.board())
             val sig = (move as? BotMove.Drag)?.signature ?: (move as? BotMove.Tap)?.signature ?: break
             if (sig == "UNDO") undos++
-            if (sig != "UNDO" || undoWorks) sim.apply(sig)
+            if (sig != "UNDO" || undoWorks) sim.play(move)
         }
         return sim.won
     }
@@ -224,6 +224,108 @@ class SolitaireSolverTest {
             undos = 0
             play(seed, SolitaireSolver(60), undoWorks = false)
             assertTrue("$undos", undos <= 1)
+        }
+    }
+
+    @Test
+    fun solver_knowsWhatAScorePopupHides() {
+        // 8♥ goes from the waste onto 9♣; "+25" then covers that column for a while
+        val board = CardRecognizer().recognize(TestImages.resource("midgame.png"))
+        val solver = SolitaireSolver()
+        // Draw one card first, so that the solver knows what lies beneath the eight
+        val covered = BoardState.COLUMN + 5
+        var move = solver.chooseNextMove(board)
+        var tries = 0
+        while (move !is BotMove.Drag && tries++ < 30) move = solver.chooseNextMove(board.copy(hasStock = tries % 2 == 0))
+        assertTrue("$move", (move as BotMove.Drag).description.startsWith("8♥ → 9♣"))
+        // The eight is still on the waste: nothing is certain, whatever hides the column
+        assertEquals(null, solver.complete(board.copy(unreadable = true, doubtful = setOf(covered))))
+    }
+
+    @Test
+    fun solver_fillsInTheCoveredPile() {
+        var filled = 0
+        var uncovered = 0
+        for (seed in 0 until 25) {
+            val sim = KlondikeSim(seed, 3)
+            val solver = SolitaireSolver(60)
+            var steps = 0
+            while (!sim.won && steps++ < 400) {
+                val before = sim.board()
+                val move = solver.chooseNextMove(before)
+                if (!sim.play(move)) break
+                val after = sim.board()
+                if (move !is BotMove.Drag) continue
+                val to = move.signature.substringAfter("->")
+                val card = move.signature.substringAfter(':')
+                val pile = if (to[0] == 'T') BoardState.COLUMN + to[1].digitToInt() else before.findFoundationIndex(Suit.entries.first { card.endsWith(it.symbol) })
+                // What a popup does to the pile: a column seems shorter, a foundation empty
+                val hidden = after.copy(
+                    unreadable = true, doubtful = setOf(pile),
+                    columns = after.columns.map { if (BoardState.COLUMN + it.index == pile) it.copy(cards = it.cards.takeLast(1)) else it },
+                    foundations = after.foundations.mapIndexed { i, c -> if (i == pile) null else c }
+                )
+                val told = solver.complete(hidden, allowNew = true) ?: continue
+                if (solver.complete(hidden) == null) uncovered++
+                filled++
+                assertEquals(after.columns.map { c -> c.cards.map { it.shortLabel() } }, told.columns.map { c -> c.cards.map { it.shortLabel() } })
+                assertEquals(Suit.entries.map(after::foundationRankFor), Suit.entries.map(told::foundationRankFor))
+                assertFalse(told.unreadable)
+                // As long as the card has not left its place, it must not claim anything
+                assertEquals(null, solver.complete(before.copy(unreadable = true, doubtful = setOf(pile)), allowNew = true))
+            }
+        }
+        assertTrue("$filled $uncovered", filled > 300 && uncovered > 100)
+    }
+
+    @Test
+    fun solver_fillsInTheCoveredOldPlace() {
+        var filled = 0
+        for (seed in 0 until 12) {
+            var saved = ""
+            repeat(2) {
+                val sim = KlondikeSim(seed, 3)
+                val solver = SolitaireSolver(60, book = DealBook(saved) { saved = it })
+                var steps = 0
+                while (!sim.won && steps++ < 400) {
+                    val before = sim.board()
+                    val move = solver.chooseNextMove(before)
+                    if (!sim.play(move)) break
+                    if (move !is BotMove.Drag || move.signature[0] != 'T') continue
+                    val after = sim.board()
+                    val pile = move.signature[1].digitToInt()
+                    fun hide(b: BoardState) = b.copy(
+                        unreadable = true, doubtful = setOf(BoardState.COLUMN + pile),
+                        columns = b.columns.map { if (it.index == pile) it.copy(cards = emptyList()) else it }
+                    )
+                    assertEquals("nothing arrived yet", null, solver.complete(hide(before), allowNew = true))
+                    val told = solver.complete(hide(after), allowNew = true) ?: continue
+                    filled++
+                    assertEquals(after.columns.map { c -> c.hiddenCount to c.cards.map { it.shortLabel() } }, told.columns.map { c -> c.hiddenCount to c.cards.map { it.shortLabel() } })
+                    // Its new place is covered too: the card may still be under way
+                    val to = move.signature.substringAfter("->")
+                    if (to[0] == 'T') assertEquals(null, solver.complete(hide(after).copy(doubtful = setOf(BoardState.COLUMN + pile, BoardState.COLUMN + to[1].digitToInt())), allowNew = true))
+                }
+            }
+        }
+        assertTrue("$filled", filled > 200)
+    }
+
+    @Test
+    fun solver_copesWithSwallowedTaps() {
+        for (seed in 0 until 25) {
+            var saved = ""
+            repeat(2) {
+                val sim = KlondikeSim(seed, 3)
+                val solver = SolitaireSolver(60, book = DealBook(saved) { saved = it })
+                var steps = 0
+                while (!sim.won) {
+                    assertTrue("deal $seed goes on forever", steps++ < 1500)
+                    val move = solver.chooseNextMove(sim.board())
+                    // In every row of quick taps the game misses one
+                    if (!sim.play(if (move is BotMove.Tap && move.times > 1) move.copy(times = move.times - 1) else move)) break
+                }
+            }
         }
     }
 

@@ -61,19 +61,19 @@ class CardRecognizer {
             )
         }
 
-        var readable = true
-        val foundations = foundationRects.map { r ->
+        val doubtful = HashSet<Int>()
+        val foundations = foundationRects.mapIndexed { i, r ->
             val read = readTopRowCard(img, r.left, cw, rowTop, rowBottom)
-            readable = readable && read.ok
+            if (!read.ok) doubtful += i
             read.cards.lastOrNull()
         }
 
         val (waste, fan) = readWaste(img, wasteRect, cw)
-        readable = readable && waste.ok
+        if (!waste.ok) doubtful += BoardState.WASTE
 
         val columns = colRects.mapIndexed { i, r ->
             val (column, ok) = readColumn(img, i, r, cw, cardH)
-            readable = readable && ok
+            if (!ok) doubtful += BoardState.COLUMN + i
             column
         }
 
@@ -81,7 +81,7 @@ class CardRecognizer {
             foundations, foundationRects, waste.cards.lastOrNull(), wasteRect,
             purpleRatio(img, stockRect) > 0.30f, stockRect, columns, w, h
         )
-        return board.copy(unreadable = !readable || hasDuplicates(board), wasteFan = if (board.wasteCard == null) 0 else fan)
+        return board.copy(unreadable = doubtful.isNotEmpty() || hasDuplicates(board), doubtful = doubtful, wasteFan = if (board.wasteCard == null) 0 else fan)
     }
 
     /** The narrow felt gutters between columns are visible on every board, however long the columns are. */

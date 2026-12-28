@@ -6,6 +6,7 @@ import com.yuhnusfuii.solitairebot.model.BoardState
 import com.yuhnusfuii.solitairebot.model.BotMove
 import com.yuhnusfuii.solitairebot.model.DetectedCard
 import com.yuhnusfuii.solitairebot.model.Suit
+import com.yuhnusfuii.solitairebot.model.TableauColumn
 import java.util.stream.IntStream
 import kotlin.random.Random
 
@@ -96,19 +97,92 @@ class SolitaireSolver(private val samples: Int = 1000, private val seed: Int = 1
 
     /**
      * Whether [board] is exactly what the last move had to lead to, so that there is no need to look
-     * twice. Never true while the move uncovers a card not seen before.
+     * twice. A card not seen before can only be accepted as such with [allowNew].
      */
-    fun isExpected(board: BoardState): Boolean {
+    fun isExpected(board: BoardState, allowNew: Boolean = false): Boolean {
         if (!hasNext || !board.isGameScreen || board.unreadable) return false
         val t = next
+        val open = board.columns.flatMap { it.cards }.map(::id)
+        fun fits(expected: Int, seen: Int) = expected == seen ||
+            allowNew && expected == -1 && seen >= 0 && t.found[seen / 13] <= seen % 13 && open.count { it == seen } <= 1 &&
+            (0 until 7).none { i -> (0 until t.len[i]).any { t.col[i][it] == seen } }
         val top = if (t.p > 0) t.deck[t.p - 1] else NONE
-        if (top != (board.wasteCard?.let(::id) ?: NONE) || board.hasStock != t.p < t.n) return false
+        if (!fits(top, board.wasteCard?.let(::id) ?: NONE) || board.hasStock != t.p < t.n) return false
         if (Suit.entries.any { t.found[it.ordinal] != board.foundationRankFor(it) }) return false
         return board.columns.withIndex().all { (i, c) ->
             c.hiddenCount == t.hid[i] && c.hiddenCount + c.cards.size == t.len[i] &&
-                c.cards.withIndex().all { (k, card) -> t.col[i][t.hid[i] + k] == id(card) }
+                c.cards.withIndex().all { (k, card) -> fits(t.col[i][t.hid[i] + k], id(card)) }
         }
     }
+
+    /**
+     * [board] as it certainly is after the last move, or null if that cannot be told from this read.
+     * Score popups hide the card just moved for almost a second. Once the card has left its old place
+     * and every readable pile is as it should be, what lies underneath is known anyway.
+     *
+     * @param allowNew also when the move uncovers a new card; then two reads should agree on it
+     */
+    fun complete(board: BoardState, allowNew: Boolean = false): BoardState? {
+        if (isExpected(board, allowNew)) return board
+        val m = lastMove ?: return null
+        val old = lastBoard ?: return null
+        if (!hasNext || !board.isGameScreen || lastSig != signature(m) || board.doubtful.isEmpty() || board.doubtful.size > 2) return null
+        val source = when (m.kind) {
+            Kind.TABLEAU, Kind.TABLEAU_TO_FOUNDATION -> BoardState.COLUMN + m.src
+            Kind.DECK_TO_TABLEAU, Kind.DECK_TO_FOUNDATION -> BoardState.WASTE
+            else -> return null
+        }
+        if (BoardState.WASTE in board.doubtful) return null
+        val toFoundation = m.kind == Kind.TABLEAU_TO_FOUNDATION || m.kind == Kind.DECK_TO_FOUNDATION
+        val moved = if (source == BoardState.WASTE) listOfNotNull(old.wasteCard) else old.columns[m.src].cards.dropWhile { id(it) != m.card }
+        val slot = old.findFoundationIndex(Suit.entries[m.card / 13])
+        // With the old place covered as well, only the card's arrival proves that it moved
+        val left = if (source !in board.doubtful) null else {
+            if ((if (toFoundation) slot else BoardState.COLUMN + m.dst) in board.doubtful) return null
+            old.columns[m.src].without(moved, next.col[m.src].getOrElse(next.len[m.src] - 1) { NONE }) ?: return null
+        }
+        val full = board.copy(
+            foundations = board.foundations.mapIndexed { i, card ->
+                if (i !in board.doubtful) card else if (toFoundation && i == slot) moved.firstOrNull()?.movedTo(old.foundationRects[i].centerX, old.foundationRects[i].top) else old.foundations[i]
+            },
+            columns = board.columns.mapIndexed { i, column ->
+                if (BoardState.COLUMN + i !in board.doubtful) column else if (left != null && i == m.src) left else if (!toFoundation && i == m.dst) old.columns[i].with(moved) else old.columns[i]
+            },
+            unreadable = false, doubtful = emptySet()
+        )
+        return full.takeIf { isExpected(it, allowNew) }
+    }
+
+    private fun DetectedCard.movedTo(x: Float, y: Float) = copy(centerX = x, centerY = centerY - topY + y, topY = y, bottomY = bottomY - topY + y)
+
+    /** What stays behind when [gone] leaves; [below] is the card it uncovers. Null if that one is not known yet. */
+    private fun TableauColumn.without(gone: List<DetectedCard>, below: Int): TableauColumn? {
+        val width = emptyRect.width
+        fun DetectedCard.onTop() = copy(centerY = topY + width * 0.76f, bottomY = topY + width * 1.53f)
+        val rest = cards.dropLast(gone.size)
+        if (rest.isNotEmpty()) return copy(cards = rest.dropLast(1) + rest.last().onTop())
+        if (hiddenCount == 0) return copy(cards = emptyList())
+        if (below < 0) return null
+        val first = cards.firstOrNull() ?: return null
+        val y = first.topY - (first.topY - emptyRect.top) / hiddenCount
+        return copy(hiddenCount = hiddenCount - 1, cards = listOf(first.copy(rank = below % 13 + 1, suit = Suit.entries[below / 13], topY = y).onTop()))
+    }
+
+    private fun TableauColumn.with(more: List<DetectedCard>): TableauColumn {
+        val width = emptyRect.width
+        val pitch = if (cards.size > 1) cards[cards.size - 1].topY - cards[cards.size - 2].topY else width * 0.46f
+        val first = cards.lastOrNull()?.let { it.topY + pitch } ?: emptyRect.top
+        val all = cards + more.mapIndexed { i, c -> c.movedTo(emptyRect.centerX, first + i * pitch) }
+        return copy(cards = all.mapIndexed { i, c ->
+            val bottom = if (i < all.lastIndex) all[i + 1].topY else c.topY + width * 1.53f
+            c.copy(centerY = if (i < all.lastIndex) (c.topY + bottom) / 2f else c.topY + width * 0.76f, bottomY = bottom)
+        })
+    }
+
+    /** How often a row of quick taps on the stock turned over fewer cards than it should have. */
+    var missedDraws = 0
+        private set
+    private var lastTaps = 1
 
     /** An ad or a popup swallowed the last touch, so a missing reaction is not the move's fault. */
     fun onInterrupted() {
@@ -364,7 +438,7 @@ class SolitaireSolver(private val samples: Int = 1000, private val seed: Int = 1
                     t.drawCount = if (board.wasteFan == 1) 1 else 3
                     drawKnown = true
                 }
-                p = t.drawn(p)
+                repeat(lastTaps) { p = t.drawn(p) }
             }
         } else if (previous != null && size == t.n - 1 && p > 0) {
             t.takeDeck(p - 1)
@@ -387,7 +461,7 @@ class SolitaireSolver(private val samples: Int = 1000, private val seed: Int = 1
         t.p = actual
         if (actual > 0) {
             if (t.deck[actual - 1] >= 0 && t.deck[actual - 1] != top) {
-                if (lastSig == STOCK && ++surprises >= 3) distrustStock()
+                if (lastSig == STOCK && lastTaps > 1) missedDraws++ else if (lastSig == STOCK && ++surprises >= 3) distrustStock()
                 forget(size)
                 deckSynced = top < 0 || !board.hasStock
             }
@@ -641,13 +715,23 @@ class SolitaireSolver(private val samples: Int = 1000, private val seed: Int = 1
     }
 
     private fun draw(board: BoardState, wanted: Int): BotMove {
-        idleDraws++
         lastSig = STOCK
         next.copyFrom(table)
-        next.p = next.drawn(next.p)
+        // As long as only cards already noted come by, there is no need to look at each of them
+        var taps = 0
+        var recycleAt = 0
+        do {
+            if (next.p >= next.n) recycleAt = taps + 1
+            next.p = next.drawn(next.p)
+            taps++
+            val top = if (next.p > 0) next.deck[next.p - 1] else NONE
+        } while (knowsStock && deckSynced && wanted >= 0 && taps < MAX_TAPS && top != -1 && top != wanted)
+        lastTaps = taps
+        idleDraws += taps
+        pendingDraws += taps - 1
         hasNext = true
         val why = if (wanted >= 0) "Rút bài (tìm ${label(wanted)})" else "Rút bài"
-        return BotMove.Tap(board.stockRect.centerX, board.stockRect.centerY, why, STOCK)
+        return BotMove.Tap(board.stockRect.centerX, board.stockRect.centerY, why, STOCK, taps, recycleAt)
     }
 
     private fun signature(m: Move): String = when (m.kind) {
@@ -669,6 +753,7 @@ class SolitaireSolver(private val samples: Int = 1000, private val seed: Int = 1
         const val UNDO_GAIN = 0.01f
         const val MAX_ATTEMPTS = 4
         const val MAX_IDLE = 60
+        const val MAX_TAPS = 10
         const val MAX_IDLE_DRAWS = 120
         const val MAX_POSITIONS = 5000
         const val MAX_RESCUES = 3

@@ -91,6 +91,16 @@ class KlondikeSim(seed: Int, private val drawCount: Int) {
         for (i in 0 until 7) if (up[i].isEmpty() && hidden[i].isNotEmpty()) up[i] += hidden[i].removeLast()
     }
 
+    /** Carries out what the bot wants; false if it gave up. */
+    fun play(m: BotMove): Boolean {
+        when (m) {
+            is BotMove.Drag -> apply(m.signature)
+            is BotMove.Tap -> repeat(m.times) { apply(m.signature) }
+            else -> return false
+        }
+        return true
+    }
+
     companion object {
         fun winRate(games: Int, drawCount: Int, firstSeed: Int = 0, solver: () -> (BoardState) -> BotMove): Double =
             (firstSeed until firstSeed + games).toList().parallelStream().filter { seed ->
@@ -98,11 +108,7 @@ class KlondikeSim(seed: Int, private val drawCount: Int) {
                 val next = solver()
                 var steps = 0
                 while (!sim.won && steps++ < 1500) {
-                    when (val m = next(sim.board())) {
-                        is BotMove.Drag -> sim.apply(m.signature)
-                        is BotMove.Tap -> sim.apply(m.signature)
-                        else -> break
-                    }
+                    if (!sim.play(next(sim.board()))) break
                 }
                 sim.won
             }.count().toDouble() / games

@@ -18,6 +18,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.SystemClock
 import android.util.DisplayMetrics
 import android.view.Gravity
 import android.view.LayoutInflater
@@ -85,12 +86,17 @@ class BotForegroundService : Service() {
     private var stuckSig = ""
     private var stuckSinceMs = 0L
     private var dragPatienceMs = 0L
+    private var lastActionMs = 0L
+    private var lastWasDraw = false
+    private var drawMs = 240L
+    private var landingMs = LANDING_MS
+    private var landingFloorMs = 300L
     private var unreadableStreak = 0
     private var lastBoardSig = ""
     private var lastAdActionTimeMs = 0L
 
     private val speedLabels = arrayOf("0.5x", "1x", "2x")
-    private val speedDelaysMs = longArrayOf(700L, 250L, 80L)
+    private val speedDelaysMs = longArrayOf(700L, 250L, 0L)
     private val dragDurationsMs = longArrayOf(380L, 260L, 200L)
 
     override fun onCreate() {
@@ -196,17 +202,26 @@ class BotForegroundService : Service() {
     private suspend fun readSettledBoard(preferScreenshot: Boolean): BoardState? {
         var previous: BoardState? = null
         var usable = 0
-        repeat(9) {
-            val board = readBoard(preferScreenshot) ?: return previous
+        repeat(12) { tries ->
+            // With a pile still covered, the card needs to have had the time to land
+            val landed = SystemClock.uptimeMillis() - lastActionMs >= landingMs
+            val seen = readBoard(preferScreenshot) ?: return previous
+            val board = if (landed && seen.unreadable) solver.complete(seen, allowNew = true) ?: seen else seen
             if (!board.isGameScreen) return board
             // Exactly what the last move had to produce: no need for a second look
-            if (solver.isExpected(board)) return board
+            if (solver.isExpected(board)) {
+                // Learn how long a draw takes on this phone, so that the first look comes just in time
+                if (lastWasDraw) drawMs = (if (tries == 0) drawMs - 8 else drawMs + 60).coerceIn(120L, 500L)
+                else landingMs = maxOf(landingFloorMs, landingMs - 10)
+                return board
+            }
             val same = previous?.stateSignature() == board.stateSignature()
             usable = if (same) usable + 1 else 0
             // A stable but inconsistent read gets a few more chances
             if (usable >= 1 && !board.unreadable) return board
             previous = board
-            delay(140L)
+            // Everything in its place and only a new card to confirm: look again at once
+            delay(if (solver.complete(board, allowNew = true) != null) 60L else if (board.unreadable) 90L else 140L)
         }
         return previous
     }
@@ -339,6 +354,7 @@ class BotForegroundService : Service() {
 
         botLoopJob = scope.launch {
             stepMutex.withLock { solver.reset() }
+            lastActionMs = 0L
             while (isActive && isBotRunning) {
                 val keepGoing = executeSingleStep()
                 if (!keepGoing) {
@@ -472,6 +488,11 @@ class BotForegroundService : Service() {
 
         return when (val move = solver.chooseNextMove(board)) {
             is BotMove.Drag -> {
+                if (move.attempt > 0) {
+                    // Too hasty for this phone: wait longer, and never get this quick again
+                    landingFloorMs = maxOf(landingFloorMs, (landingMs + 60L).coerceAtMost(900L))
+                    landingMs = (landingMs + 150L).coerceAtMost(1200L)
+                }
                 val retry = if (move.attempt > 0) " (thử lại ${move.attempt})" else ""
                 updateStatus((if (solver.solved) "🎯 " else "") + move.description + retry)
                 if (move.preferTap) {
@@ -488,14 +509,23 @@ class BotForegroundService : Service() {
                         holdMs = 260L + (distance * 0.25f).toLong() + dragPatienceMs
                     )
                 }
-                delay(SETTLE_MS)
+                lastWasDraw = false
+                lastActionMs = SystemClock.uptimeMillis()
+                delay(landingMs)
                 true
             }
 
             is BotMove.Tap -> {
                 updateStatus((if (solver.solved) "🎯 " else "") + move.description)
-                acc.performTap(move.x, move.y)
-                delay(SETTLE_MS)
+                for (tap in 1..move.times) {
+                    acc.performTap(move.x, move.y)
+                    if (tap == move.times) break
+                    // Slow down if the game does not keep up with quick taps
+                    delay(minOf(180L + 120L * solver.missedDraws, 600L) + speedDelaysMs[speedIndex] / 2 + if (tap == move.recycleAt) 350L else 0L)
+                }
+                lastWasDraw = true
+                lastActionMs = SystemClock.uptimeMillis()
+                delay(drawMs)
                 true
             }
 
@@ -563,7 +593,7 @@ class BotForegroundService : Service() {
         const val EXTRA_RESULT_DATA = "extra_result_data"
         private const val CHANNEL_ID = "solitaire_bot_channel"
         private const val NOTIFICATION_ID = 1001
-        private const val SETTLE_MS = 260L
+        private const val LANDING_MS = 430L
         private const val CAPTURE_LOST = "⚠ Mất quyền chụp màn hình. Mở app Solitaire Bot và bấm Bật Bot lại."
 
         @Volatile

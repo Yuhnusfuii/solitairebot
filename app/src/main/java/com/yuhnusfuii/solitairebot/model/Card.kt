@@ -88,8 +88,15 @@ data class BoardState(
     /** Only meaningful when [isGameScreen] is false. */
     val popup: Popup = Popup.NONE,
     /** The "play again" button of the window that ends a lost game. */
-    val replayButton: PileRect? = null
+    val replayButton: PileRect? = null,
+    /** The piles that could not be read: 0..3 foundations, [WASTE], [COLUMN] + 0..6 columns. */
+    val doubtful: Set<Int> = emptySet()
 ) {
+    companion object {
+        const val WASTE = 4
+        const val COLUMN = 5
+    }
+
     fun foundationRankFor(suit: Suit): Int {
         var best = 0
         for (c in foundations) {
@@ -137,7 +144,10 @@ sealed class BotMove {
         val x: Float,
         val y: Float,
         val description: String,
-        val signature: String
+        val signature: String,
+        /** How often to tap in a row; after tap number [recycleAt] the pile is turned over first. */
+        val times: Int = 1,
+        val recycleAt: Int = 0
     ) : BotMove()
 
     data class Drag(
