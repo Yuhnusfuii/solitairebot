@@ -5,6 +5,7 @@ import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.projection.MediaProjectionConfig
 import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
@@ -94,7 +95,13 @@ class MainActivity : AppCompatActivity() {
                 return@setOnClickListener
             }
             val mpManager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-            screenCaptureLauncher.launch(mpManager.createScreenCaptureIntent())
+            // Android 14+ offers "share one app" by default; the bot needs the whole screen
+            val captureIntent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                mpManager.createScreenCaptureIntent(MediaProjectionConfig.createConfigForDefaultDisplay())
+            } else {
+                mpManager.createScreenCaptureIntent()
+            }
+            screenCaptureLauncher.launch(captureIntent)
         }
 
         binding.btnStopBot.setOnClickListener {

@@ -10,12 +10,8 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
-import android.graphics.Bitmap
+import android.content.res.ColorStateList
 import android.graphics.PixelFormat
-import android.hardware.display.DisplayManager
-import android.hardware.display.VirtualDisplay
-import android.media.ImageReader
-import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Handler
@@ -33,7 +29,9 @@ import androidx.core.app.NotificationCompat
 import com.yuhnusfuii.solitairebot.R
 import com.yuhnusfuii.solitairebot.engine.AdDetector
 import com.yuhnusfuii.solitairebot.engine.CardRecognizer
+import com.yuhnusfuii.solitairebot.engine.PixelImage
 import com.yuhnusfuii.solitairebot.engine.SolitaireSolver
+import com.yuhnusfuii.solitairebot.model.BoardState
 import com.yuhnusfuii.solitairebot.model.BotMove
 import com.yuhnusfuii.solitairebot.ui.MainActivity
 import kotlinx.coroutines.CoroutineScope
@@ -44,18 +42,16 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlin.math.hypot
 
 class BotForegroundService : Service() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val mainHandler = Handler(Looper.getMainLooper())
 
-    private var mediaProjection: MediaProjection? = null
-    private var virtualDisplay: VirtualDisplay? = null
-    private var imageReader: ImageReader? = null
-    private var screenWidth = 0
-    private var screenHeight = 0
-    private var screenDensity = 0
+    private val grabber = ScreenGrabber(mainHandler)
 
     private var windowManager: WindowManager? = null
     private var overlayView: View? = null
@@ -66,15 +62,23 @@ class BotForegroundService : Service() {
     private val recognizer = CardRecognizer()
     private val solver = SolitaireSolver()
 
+    /** Only one step may touch the screen at a time. */
+    private val stepMutex = Mutex()
+
+    @Volatile
     private var isBotRunning = false
     private var botLoopJob: Job? = null
     private var speedIndex = 1 // 0=Slow, 1=Normal, 2=Fast
     private var nonGameStreak = 0
+    private var blindStreak = 0
+    private var dragPatienceMs = 0L
+    private var unreadableStreak = 0
+    private var lastBoardSig = ""
     private var lastAdActionTimeMs = 0L
 
     private val speedLabels = arrayOf("0.5x", "1x", "2x")
-    private val speedDelaysMs = longArrayOf(1100L, 680L, 400L)
-    private val dragDurationsMs = longArrayOf(340L, 260L, 190L)
+    private val speedDelaysMs = longArrayOf(700L, 250L, 80L)
+    private val dragDurationsMs = longArrayOf(380L, 260L, 200L)
 
     override fun onCreate() {
         super.onCreate()
@@ -107,7 +111,8 @@ class BotForegroundService : Service() {
                 }
             }
         }
-        return START_STICKY
+        // A restart without the user's capture consent could not do anything
+        return START_NOT_STICKY
     }
 
     private fun createNotificationChannel() {
@@ -147,76 +152,47 @@ class BotForegroundService : Service() {
     }
 
     private fun setupMediaProjection(resultCode: Int, data: Intent) {
-        releaseProjection()
         val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         val metrics = DisplayMetrics()
         @Suppress("DEPRECATION")
         wm.defaultDisplay.getRealMetrics(metrics)
-        screenWidth = metrics.widthPixels
-        screenHeight = metrics.heightPixels
-        screenDensity = metrics.densityDpi
 
         val mpManager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
         val projection = mpManager.getMediaProjection(resultCode, data) ?: return
-        projection.registerCallback(object : MediaProjection.Callback() {
-            override fun onStop() {
-                mainHandler.post {
-                    updateStatus("Chụp màn hình đã dừng.")
-                    stopBotLoop()
-                }
+        grabber.start(projection, metrics.widthPixels, metrics.heightPixels, metrics.densityDpi) {
+            // The accessibility screenshot takes over on Android 11+
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+                updateStatus(CAPTURE_LOST)
+                stopBotLoop()
             }
-        }, mainHandler)
-
-        val reader = ImageReader.newInstance(
-            screenWidth, screenHeight, PixelFormat.RGBA_8888, 2
-        )
-        val vd = projection.createVirtualDisplay(
-            "SolitaireBotCapture",
-            screenWidth, screenHeight, screenDensity,
-            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-            reader.surface,
-            null,
-            mainHandler
-        )
-
-        mediaProjection = projection
-        imageReader = reader
-        virtualDisplay = vd
+        }
     }
 
-    private fun captureFrame(): Bitmap? {
-        val reader = imageReader ?: return null
-        val image = try {
-            reader.acquireLatestImage()
-        } catch (_: Exception) {
-            null
-        } ?: return null
+    private suspend fun readBoard(preferScreenshot: Boolean = false): BoardState? {
+        val frame = grabber.grab(preferScreenshot) ?: return null
+        val image = PixelImage.from(frame)
+        frame.recycle()
+        return recognizer.recognize(image)
+    }
 
-        return try {
-            val plane = image.planes[0]
-            val buffer = plane.buffer
-            val pixelStride = plane.pixelStride
-            val rowStride = plane.rowStride
-            val rowPadding = rowStride - pixelStride * screenWidth
-
-            val raw = Bitmap.createBitmap(
-                screenWidth + rowPadding / pixelStride,
-                screenHeight,
-                Bitmap.Config.ARGB_8888
-            )
-            raw.copyPixelsFromBuffer(buffer)
-            if (rowPadding == 0) {
-                raw
-            } else {
-                val cropped = Bitmap.createBitmap(raw, 0, 0, screenWidth, screenHeight)
-                raw.recycle()
-                cropped
-            }
-        } catch (_: Exception) {
-            null
-        } finally {
-            image.close()
+    /**
+     * Waits until two consecutive reads agree, so a card in flight is never taken for a real
+     * position. Returns the last read after the timeout.
+     */
+    private suspend fun readSettledBoard(preferScreenshot: Boolean): BoardState? {
+        var previous: BoardState? = null
+        var usable = 0
+        repeat(9) {
+            val board = readBoard(preferScreenshot) ?: return previous
+            if (!board.isGameScreen) return board
+            val same = previous?.stateSignature() == board.stateSignature()
+            usable = if (same) usable + 1 else 0
+            // A stable but inconsistent read gets a few more chances
+            if (usable >= 1 && !board.unreadable) return board
+            previous = board
+            delay(140L)
         }
+        return previous
     }
 
     @SuppressLint("InflateParams", "ClickableViewAccessibility")
@@ -268,19 +244,15 @@ class BotForegroundService : Service() {
 
         btnScan.setOnClickListener {
             scope.launch {
-                val frame = captureFrame()
-                if (frame == null) {
-                    updateStatus("Chưa lấy được khung hình.")
-                } else {
-                    val board = recognizer.recognize(frame)
-                    frame.recycle()
-                    val msg = if (!board.isGameScreen) {
-                        "Không phải màn hình game Solitaire"
-                    } else {
-                        board.summary()
+                val board = readBoard()
+                updateStatus(
+                    when {
+                        board == null -> CAPTURE_LOST
+                        !board.isGameScreen -> "Không phải màn hình game Solitaire"
+                        board.unreadable -> "(chưa chắc) ${board.summary()}"
+                        else -> board.summary()
                     }
-                    updateStatus(msg)
-                }
+                )
             }
         }
 
@@ -333,17 +305,21 @@ class BotForegroundService : Service() {
             updateStatus("Hãy bật Trợ năng (Accessibility) cho Bot!")
             return
         }
-        solver.reset()
         nonGameStreak = 0
+        blindStreak = 0
+        unreadableStreak = 0
+        lastBoardSig = ""
+        botLoopJob?.cancel()
         lastAdActionTimeMs = 0L
         isBotRunning = true
         mainHandler.post {
             btnToggle?.text = "⏸ Dừng"
-            btnToggle?.setBackgroundColor(0xFFEF4444.toInt())
+            btnToggle?.backgroundTintList = ColorStateList.valueOf(0xFFEF4444.toInt())
         }
         updateStatus("Bot đang chạy...")
 
         botLoopJob = scope.launch {
+            stepMutex.withLock { solver.reset() }
             while (isActive && isBotRunning) {
                 val keepGoing = executeSingleStep()
                 if (!keepGoing) {
@@ -361,24 +337,34 @@ class BotForegroundService : Service() {
         botLoopJob = null
         mainHandler.post {
             btnToggle?.text = "▶ Chạy"
-            btnToggle?.setBackgroundColor(0xFF22C55E.toInt())
+            btnToggle?.backgroundTintList = ColorStateList.valueOf(0xFF22C55E.toInt())
         }
     }
 
-    private suspend fun executeSingleStep(): Boolean {
+    private suspend fun executeSingleStep(): Boolean = stepMutex.withLock { step() }
+
+    private suspend fun step(): Boolean {
         val acc = SolitaireAccessibilityService.instance
         if (acc == null) {
             updateStatus("Thiếu quyền Trợ năng (Accessibility)!")
             return false
         }
 
-        val frame = captureFrame()
-        if (frame == null) {
-            updateStatus("Đang chờ khung hình...")
+        var board = readSettledBoard(preferScreenshot = false)
+        // Nothing changed after the last move: make sure we are not looking at an old frame
+        if (board != null && board.isGameScreen && board.stateSignature() == lastBoardSig) {
+            board = readSettledBoard(preferScreenshot = true)
+        }
+        if (board == null) {
+            if (++blindStreak >= 4) {
+                updateStatus(CAPTURE_LOST)
+                return false
+            }
+            updateStatus("Đang chờ khung hình... ($blindStreak)")
+            delay(500L)
             return true
         }
-
-        val board = recognizer.recognize(frame)
+        blindStreak = 0
 
         // Smart ad / popup handling: never spam-tap ad content
         if (!board.isGameScreen) {
@@ -387,8 +373,9 @@ class BotForegroundService : Service() {
             if (nonGameStreak >= 2 && now - lastAdActionTimeMs >= 3500L) {
                 lastAdActionTimeMs = now
                 // 1) Try locating a crisp top-right / top-left X close icon first
-                val closeBtn = AdDetector.findCloseButton(frame)
-                frame.recycle()
+                val frame = grabber.grab()
+                val closeBtn = frame?.let { AdDetector.findCloseButton(it) }
+                frame?.recycle()
                 if (closeBtn != null) {
                     updateStatus("📺 Thấy nút đóng QC, đang đóng...")
                     acc.performTap(closeBtn.x, closeBtn.y)
@@ -398,7 +385,6 @@ class BotForegroundService : Service() {
                     acc.performBack()
                 }
             } else {
-                frame.recycle()
                 updateStatus("📺 Đang chờ qua quảng cáo... (${nonGameStreak})")
             }
             delay(1100L)
@@ -406,26 +392,51 @@ class BotForegroundService : Service() {
         }
 
         // Back on the game screen
-        frame.recycle()
         if (nonGameStreak > 0) {
             nonGameStreak = 0
             updateStatus("✓ Đã qua quảng cáo, tiếp tục chơi!")
         }
 
+        // Never act on a board that contradicts itself
+        if (board.unreadable) {
+            unreadableStreak++
+            updateStatus("🔍 Chưa đọc chắc bài, đọc lại... ($unreadableStreak)\n${board.summary()}")
+            if (unreadableStreak >= 15) {
+                updateStatus("⚠ Không đọc được bài. Kéo bảng nổi ra khỏi vùng bài rồi bấm Chạy lại.")
+                return false
+            }
+            delay(400L)
+            return true
+        }
+        unreadableStreak = 0
+        lastBoardSig = board.stateSignature()
+
         return when (val move = solver.chooseNextMove(board)) {
             is BotMove.Drag -> {
-                updateStatus(move.description)
-                acc.performDrag(
-                    move.startX, move.startY,
-                    move.endX, move.endY,
-                    durationMs = dragDurationsMs[speedIndex]
-                )
+                val retry = if (move.attempt > 0) " (thử lại ${move.attempt})" else ""
+                updateStatus(move.description + retry)
+                if (move.preferTap) {
+                    acc.performTap(move.startX, move.startY)
+                } else {
+                    // The card needs longer to catch up on long ways and on slow phones; when a
+                    // drag was missed, stay more patient for the rest of the session
+                    if (move.attempt > 0) dragPatienceMs = (dragPatienceMs + 150L).coerceAtMost(900L)
+                    val distance = hypot(move.endX - move.startX, move.endY - move.startY)
+                    acc.performDrag(
+                        move.startX, move.startY,
+                        move.endX, move.endY,
+                        durationMs = dragDurationsMs[speedIndex] + (distance * 0.25f).toLong(),
+                        holdMs = 260L + (distance * 0.25f).toLong() + dragPatienceMs
+                    )
+                }
+                delay(SETTLE_MS)
                 true
             }
 
             is BotMove.Tap -> {
                 updateStatus(move.description)
                 acc.performTap(move.x, move.y)
+                delay(SETTLE_MS)
                 true
             }
 
@@ -452,15 +463,6 @@ class BotForegroundService : Service() {
         }
     }
 
-    private fun releaseProjection() {
-        virtualDisplay?.release()
-        virtualDisplay = null
-        imageReader?.close()
-        imageReader = null
-        mediaProjection?.stop()
-        mediaProjection = null
-    }
-
     private fun removeOverlay() {
         overlayView?.let { view ->
             try {
@@ -475,7 +477,7 @@ class BotForegroundService : Service() {
         isServiceActive = false
         stopBotLoop()
         removeOverlay()
-        releaseProjection()
+        grabber.release()
         scope.cancel()
         super.onDestroy()
     }
@@ -489,6 +491,8 @@ class BotForegroundService : Service() {
         const val EXTRA_RESULT_DATA = "extra_result_data"
         private const val CHANNEL_ID = "solitaire_bot_channel"
         private const val NOTIFICATION_ID = 1001
+        private const val SETTLE_MS = 260L
+        private const val CAPTURE_LOST = "⚠ Mất quyền chụp màn hình. Mở app Solitaire Bot và bấm Bật Bot lại."
 
         @Volatile
         var isServiceActive: Boolean = false

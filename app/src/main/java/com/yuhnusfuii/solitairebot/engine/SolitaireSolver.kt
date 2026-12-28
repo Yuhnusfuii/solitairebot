@@ -3,250 +3,344 @@ package com.yuhnusfuii.solitairebot.engine
 import com.yuhnusfuii.solitairebot.model.BoardState
 import com.yuhnusfuii.solitairebot.model.BotMove
 import com.yuhnusfuii.solitairebot.model.DetectedCard
+import com.yuhnusfuii.solitairebot.model.PileRect
 import com.yuhnusfuii.solitairebot.model.Suit
 
 /**
- * Smart Klondike Solitaire move selector with safe foundation rules,
- * face-down uncovering priority, and loop prevention.
+ * Klondike player. Each turn it searches several moves ahead over everything it knows (the tableau,
+ * the foundations and every stock card it has already seen) and plays the first move of the best plan.
+ *
+ * A move only counts as played once the board really changed; otherwise it is retried and finally
+ * banned, so a dropped gesture never makes the bot skip a good move or repeat it forever.
  */
 class SolitaireSolver {
 
-    private val recentMoves = ArrayDeque<String>()
-    private var consecutiveStockTaps = 0
-    private var lastStateSig = ""
-    private var sameStateCount = 0
+    private class Move(val kind: Kind, val src: Int, val dst: Int, val card: Int)
+    private enum class Kind { TABLEAU_TO_FOUNDATION, WASTE_TO_FOUNDATION, TABLEAU, WASTE_TO_TABLEAU, FOUNDATION_TO_TABLEAU }
+
+    private class Node(
+        val cols: Array<IntArray>,
+        val found: IntArray,
+        val waste: Set<Int>,
+        val first: Move?,
+        val depth: Int,
+        val value: Float
+    )
+
+    // The value weights below were tuned on simulated deals (see KlondikeSim in the tests).
+
+    /** Stock cards seen in the waste and not played yet. */
+    private val knownStock = LinkedHashSet<Int>()
+    private val banned = HashSet<String>()
+    private val visited = HashSet<String>()
+    private val seenThisCycle = HashSet<Int>()
+
+    private var lastBoardSig = ""
+    private var lastMoveSig = ""
+    private var attempt = 0
+    private var stockFails = 0
+    private var tapUnreliable = false
+    private var lastFoundationSum = 0
+    private var lastWasteTop = -1
+    private var drawsSinceProgress = 0
+    private var cycleDone = false
+    private var minHidden = Int.MAX_VALUE
+    private var maxOut = 0
+    private var maxFound = 0
 
     fun reset() {
-        recentMoves.clear()
-        consecutiveStockTaps = 0
-        lastStateSig = ""
-        sameStateCount = 0
+        knownStock.clear()
+        banned.clear()
+        lastBoardSig = ""
+        lastMoveSig = ""
+        attempt = 0
+        stockFails = 0
+        tapUnreliable = false
+        lastFoundationSum = 0
+        lastWasteTop = -1
+        minHidden = Int.MAX_VALUE
+        maxOut = 0
+        maxFound = 0
+        onProgress()
+    }
+
+    private fun onProgress() {
+        banned.clear()
+        visited.clear()
+        seenThisCycle.clear()
+        drawsSinceProgress = 0
+        cycleDone = false
     }
 
     fun chooseNextMove(board: BoardState): BotMove {
-        if (!board.isGameScreen) {
-            return BotMove.Wait("Chưa thấy màn hình game Solitaire")
-        }
+        if (!board.isGameScreen) return BotMove.Wait("Chưa thấy màn hình game Solitaire")
+        if (board.foundations.all { it != null && it.rank == 13 }) return BotMove.GameWon
 
-        // Check if game is won (all 4 foundations at K)
-        if (board.foundations.all { it != null && it.rank == 13 }) {
-            return BotMove.GameWon
-        }
+        observe(board)
 
-        val stateSig = board.stateSignature()
-        if (stateSig == lastStateSig) {
-            sameStateCount++
-            if (sameStateCount >= 8) {
-                return BotMove.Stuck("Màn hình không thay đổi sau nhiều lần thử")
+        val plan = search(board)
+        if (plan != null) {
+            val fromWaste = plan.kind == Kind.WASTE_TO_FOUNDATION || plan.kind == Kind.WASTE_TO_TABLEAU
+            // The planned card is deeper in the stock: keep drawing until it shows up
+            if (!fromWaste || board.wasteCard?.let(::id) == plan.card) return play(board, plan)
+        }
+        return draw(board, wanted = plan?.card)
+    }
+
+    private fun observe(board: BoardState) {
+        val hidden = board.columns.sumOf { it.hiddenCount }
+        val found = board.foundations.sumOf { it?.rank ?: 0 }
+        val out = hidden + found + board.columns.sumOf { it.cards.size }
+        if (minHidden != Int.MAX_VALUE && hidden > minHidden + 2) reset() // a new deal
+
+        val sig = board.stateSignature()
+        if (sig == lastBoardSig) {
+            if (lastMoveSig == STOCK) {
+                stockFails++
+            } else if (lastMoveSig.isNotEmpty() && ++attempt >= MAX_ATTEMPTS) {
+                banned += lastMoveSig
+                attempt = 0
             }
         } else {
-            lastStateSig = stateSig
-            sameStateCount = 0
+            if (lastMoveSig.contains("->F") && found <= lastFoundationSum) tapUnreliable = true
+            attempt = 0
+            stockFails = 0
         }
+        lastBoardSig = sig
+        lastFoundationSum = found
 
-        // 1. Safe Foundation moves from Tableau top cards (A, 2 always; higher if safe)
-        for (col in board.columns) {
-            val top = col.topCard ?: continue
-            val currentF = board.foundationRankFor(top.suit)
-            if (top.canStackOnFoundation(currentF) && isSafeFoundationMove(top, board)) {
-                val fIdx = board.findFoundationIndex(top.suit)
-                val fRect = board.foundationRects[fIdx]
-                val sig = "T${col.index}->F$fIdx:${top.shortLabel()}"
-                if (!isRecent(sig)) {
-                    return recordMove(
-                        BotMove.Drag(
-                            startX = top.centerX,
-                            startY = top.centerY,
-                            endX = fRect.centerX,
-                            endY = fRect.centerY,
-                            description = "${top.shortLabel()} → Foundation ${fIdx + 1}",
-                            signature = sig
-                        ),
-                        resetStock = true
-                    )
-                }
+        if (hidden < minHidden || out > maxOut || found > maxFound) onProgress()
+        minHidden = minOf(minHidden, hidden)
+        maxOut = maxOf(maxOut, out)
+        maxFound = maxOf(maxFound, found)
+
+        val inPlay = board.columns.flatMap { c -> c.cards.map(::id) }.toSet()
+        knownStock.removeAll { it in inPlay || rank(it) <= board.foundationRankFor(Suit.entries[suit(it)]) }
+        val top = board.wasteCard?.let(::id) ?: -1
+        if (top >= 0) {
+            knownStock += top
+            // Meeting a card again after drawing others means the whole stock went round
+            if (top != lastWasteTop && !seenThisCycle.add(top) && !cycleDone) {
+                cycleDone = true
+                // With three-card draws some cards seen earlier can no longer surface
+                knownStock.retainAll(seenThisCycle)
             }
         }
+        lastWasteTop = top
+        visited += tableauKey(board.columns.map { c -> c.cards.map(::id).toIntArray() }.toTypedArray())
+    }
 
-        // 2. Safe Foundation move from Waste
-        board.wasteCard?.let { waste ->
-            val currentF = board.foundationRankFor(waste.suit)
-            if (waste.canStackOnFoundation(currentF) && isSafeFoundationMove(waste, board)) {
-                val fIdx = board.findFoundationIndex(waste.suit)
-                val fRect = board.foundationRects[fIdx]
-                val sig = "W->F$fIdx:${waste.shortLabel()}"
-                if (!isRecent(sig)) {
-                    return recordMove(
-                        BotMove.Drag(
-                            startX = waste.centerX,
-                            startY = waste.centerY,
-                            endX = fRect.centerX,
-                            endY = fRect.centerY,
-                            description = "Waste ${waste.shortLabel()} → Foundation ${fIdx + 1}",
-                            signature = sig
-                        ),
-                        resetStock = true
-                    )
-                }
-            }
-        }
+    // ---- search ------------------------------------------------------------------------------
 
-        // 3. Tableau -> Tableau moves that uncover hidden cards (prefer columns with most hidden cards)
-        val tableauMoves = mutableListOf<Pair<Int, BotMove.Drag>>()
-        for (src in board.columns) {
-            if (src.cards.isEmpty()) continue
-            val baseCard = src.cards.first()
+    private fun search(board: BoardState): Move? {
+        val hidden = IntArray(7) { board.columns[it].hiddenCount }
+        val open = hidden.all { it == 0 }
+        val root = Node(
+            Array(7) { i -> board.columns[i].cards.map(::id).toIntArray() },
+            IntArray(4) { board.foundationRankFor(Suit.entries[it]) },
+            knownStock.toSet(), null, 0, 0f
+        )
+        val top = board.wasteCard?.let(::id) ?: -1
 
-            for (dst in board.columns) {
-                if (dst.index == src.index) continue
+        val queue = ArrayDeque<Node>()
+        val seen = HashSet<String>()
+        queue += root
+        seen += key(root)
+        var best: Node? = null
+        var expanded = 0
 
-                if (dst.isEmpty) {
-                    // Only move a King to an empty column if it uncovers hidden cards
-                    if (baseCard.rank == 13 && src.hiddenCount > 0) {
-                        val sig = "T${src.index}->T${dst.index}:${baseCard.shortLabel()}"
-                        if (!isRecent(sig)) {
-                            val score = 80 + src.hiddenCount * 10
-                            tableauMoves.add(
-                                score to BotMove.Drag(
-                                    startX = baseCard.centerX,
-                                    startY = baseCard.centerY,
-                                    endX = dst.emptyRect.centerX,
-                                    endY = dst.emptyRect.centerY,
-                                    description = "${baseCard.shortLabel()} (C${src.index + 1}) → Trống (C${dst.index + 1})",
-                                    signature = sig
-                                )
-                            )
-                        }
+        while (queue.isNotEmpty() && expanded < MAX_NODES) {
+            val node = queue.removeFirst()
+            expanded++
+            for (m in moves(node, hidden)) {
+                if (node.first == null && signature(m) in banned) continue
+                var value = node.value - 0.5f
+                val cols = node.cols.copyOf()
+                val found = node.found.copyOf()
+                var waste = node.waste
+                val s = suit(m.card)
+                when (m.kind) {
+                    Kind.TABLEAU_TO_FOUNDATION -> {
+                        cols[m.src] = cols[m.src].copyOf(cols[m.src].size - 1)
+                        value += foundationGain(m.card, node.found, open)
+                        found[s]++
                     }
-                    continue
-                }
-
-                val dstTop = dst.topCard ?: continue
-                if (baseCard.canStackOnTableau(dstTop)) {
-                    // Only useful if it uncovers a hidden card OR clears a column to make room for a King
-                    val useful = src.hiddenCount > 0 || board.columns.any { it.hiddenCount > 0 && it.cards.firstOrNull()?.rank == 13 }
-                    if (useful) {
-                        val sig = "T${src.index}->T${dst.index}:${baseCard.shortLabel()}"
-                        val revSig = "T${dst.index}->T${src.index}:${baseCard.shortLabel()}"
-                        if (!isRecent(sig) && !isRecent(revSig)) {
-                            val score = (if (src.hiddenCount > 0) 100 else 50) + src.hiddenCount * 10
-                            tableauMoves.add(
-                                score to BotMove.Drag(
-                                    startX = baseCard.centerX,
-                                    startY = baseCard.centerY,
-                                    endX = dstTop.centerX,
-                                    endY = dstTop.centerY,
-                                    description = "${baseCard.shortLabel()} (C${src.index + 1}) → ${dstTop.shortLabel()} (C${dst.index + 1})",
-                                    signature = sig
-                                )
-                            )
-                        }
+                    Kind.WASTE_TO_FOUNDATION -> {
+                        waste = waste - m.card
+                        value += foundationGain(m.card, node.found, open) + 3f
+                        found[s]++
+                    }
+                    Kind.WASTE_TO_TABLEAU -> {
+                        waste = waste - m.card
+                        cols[m.dst] = cols[m.dst] + m.card
+                        // Parking a stock card on the tableau is no gain by itself; it is once we are stalled
+                        value += if (cycleDone) 5f else 0f
+                    }
+                    Kind.FOUNDATION_TO_TABLEAU -> {
+                        found[s]--
+                        cols[m.dst] = cols[m.dst] + m.card
+                        value -= 13f
+                    }
+                    Kind.TABLEAU -> {
+                        val at = cols[m.src].indexOf(m.card)
+                        cols[m.dst] = cols[m.dst] + cols[m.src].copyOfRange(at, cols[m.src].size)
+                        cols[m.src] = cols[m.src].copyOf(at)
+                        value -= 0.5f
                     }
                 }
+                if ((m.kind == Kind.WASTE_TO_FOUNDATION || m.kind == Kind.WASTE_TO_TABLEAU) && m.card != top) value -= 1f
+
+                // Never step back into a position already tried since the last real progress
+                if (node.first == null && m.kind == Kind.TABLEAU && tableauKey(cols) in visited) continue
+
+                val reveals = (m.kind == Kind.TABLEAU || m.kind == Kind.TABLEAU_TO_FOUNDATION) &&
+                    cols[m.src].isEmpty() && hidden[m.src] > 0
+                if (reveals) value += 40f + 2f * hidden[m.src]
+
+                val next = Node(cols, found, waste, node.first ?: m, node.depth + 1, value)
+                if (!seen.add(key(next))) continue
+                if (value > (best?.value ?: 0f)) best = next
+                // What lies under a revealed card is unknown, so plans end there
+                if (!reveals && next.depth < MAX_DEPTH) queue += next
             }
         }
-        tableauMoves.maxByOrNull { it.first }?.let { (_, move) ->
-            return recordMove(move, resetStock = true)
-        }
+        return best?.first
+    }
 
-        // 4. Waste -> Tableau
-        board.wasteCard?.let { waste ->
-            for (dst in board.columns) {
-                if (dst.isEmpty && waste.rank == 13) {
-                    val sig = "W->T${dst.index}:${waste.shortLabel()}"
-                    if (!isRecent(sig)) {
-                        return recordMove(
-                            BotMove.Drag(
-                                startX = waste.centerX,
-                                startY = waste.centerY,
-                                endX = dst.emptyRect.centerX,
-                                endY = dst.emptyRect.centerY,
-                                description = "Waste ${waste.shortLabel()} → Trống (C${dst.index + 1})",
-                                signature = sig
-                            ),
-                            resetStock = true
-                        )
-                    }
-                } else {
-                    val dstTop = dst.topCard ?: continue
-                    if (waste.canStackOnTableau(dstTop)) {
-                        val sig = "W->T${dst.index}:${waste.shortLabel()}"
-                        if (!isRecent(sig)) {
-                            return recordMove(
-                                BotMove.Drag(
-                                    startX = waste.centerX,
-                                    startY = waste.centerY,
-                                    endX = dstTop.centerX,
-                                    endY = dstTop.centerY,
-                                    description = "Waste ${waste.shortLabel()} → ${dstTop.shortLabel()} (C${dst.index + 1})",
-                                    signature = sig
-                                ),
-                                resetStock = true
-                            )
-                        }
-                    }
+    private fun foundationGain(card: Int, found: IntArray, open: Boolean): Float {
+        val r = rank(card)
+        val opposite = if (Suit.entries[suit(card)].isRed) BLACK else RED
+        val safe = r <= 2 || opposite.minOf { found[it] } >= r - 1
+        return if (safe || open) 10f else if (cycleDone) 3f else -1f
+    }
+
+    private fun moves(n: Node, hidden: IntArray): List<Move> {
+        val out = ArrayList<Move>()
+        for (i in 0 until 7) {
+            val c = n.cols[i]
+            if (c.isNotEmpty() && n.found[suit(c.last())] == rank(c.last()) - 1) {
+                out += Move(Kind.TABLEAU_TO_FOUNDATION, i, suit(c.last()), c.last())
+            }
+        }
+        for (w in n.waste) if (n.found[suit(w)] == rank(w) - 1) out += Move(Kind.WASTE_TO_FOUNDATION, -1, suit(w), w)
+
+        var emptyUsed = false
+        for (dst in 0 until 7) {
+            val target = n.cols[dst].lastOrNull()
+            if (target == null) {
+                if (hidden[dst] > 0 || emptyUsed) continue // empty columns are interchangeable
+                emptyUsed = true
+            }
+            for (src in 0 until 7) {
+                if (src == dst) continue
+                val c = n.cols[src]
+                for (k in c.indices) {
+                    if (!fits(c[k], target)) continue
+                    if (target == null && k == 0 && hidden[src] == 0) continue
+                    out += Move(Kind.TABLEAU, src, dst, c[k])
+                }
+            }
+            for (w in n.waste) if (fits(w, target)) out += Move(Kind.WASTE_TO_TABLEAU, -1, dst, w)
+            if (target != null) for (s in 0 until 4) {
+                if (n.found[s] > 2 && fits(s * 13 + n.found[s] - 1, target)) {
+                    out += Move(Kind.FOUNDATION_TO_TABLEAU, s, dst, s * 13 + n.found[s] - 1)
                 }
             }
         }
+        return out
+    }
 
-        // 5. Any remaining Foundation move (even if not strictly "safe", better than stalling)
-        for (col in board.columns) {
-            val top = col.topCard ?: continue
-            val currentF = board.foundationRankFor(top.suit)
-            if (top.canStackOnFoundation(currentF)) {
-                val fIdx = board.findFoundationIndex(top.suit)
-                val fRect = board.foundationRects[fIdx]
-                val sig = "T${col.index}->F$fIdx:${top.shortLabel()}:any"
-                if (!isRecent(sig)) {
-                    return recordMove(
-                        BotMove.Drag(
-                            startX = top.centerX,
-                            startY = top.centerY,
-                            endX = fRect.centerX,
-                            endY = fRect.centerY,
-                            description = "${top.shortLabel()} → Foundation ${fIdx + 1}",
-                            signature = sig
-                        ),
-                        resetStock = true
-                    )
-                }
+    private fun fits(card: Int, target: Int?): Boolean =
+        if (target == null) rank(card) == 13
+        else rank(card) == rank(target) - 1 && Suit.entries[suit(card)].isRed != Suit.entries[suit(target)].isRed
+
+    private fun tableauKey(cols: Array<IntArray>) = buildString {
+        for (c in cols) { for (x in c) append('0' + x); append('|') }
+    }
+
+    private fun key(n: Node) = buildString {
+        append(tableauKey(n.cols))
+        for (f in n.found) append('0' + f)
+        for (w in n.waste.sorted()) append('0' + w)
+    }
+
+    // ---- output ------------------------------------------------------------------------------
+
+    private fun play(board: BoardState, m: Move): BotMove {
+        val sig = signature(m)
+        if (sig != lastMoveSig) attempt = 0
+        lastMoveSig = sig
+        val name = label(m.card)
+
+        val srcRect: PileRect
+        val card: DetectedCard?
+        when (m.kind) {
+            Kind.TABLEAU, Kind.TABLEAU_TO_FOUNDATION -> {
+                card = board.columns[m.src].cards.first { id(it) == m.card }
+                srcRect = board.columns[m.src].emptyRect
+            }
+            Kind.WASTE_TO_FOUNDATION, Kind.WASTE_TO_TABLEAU -> {
+                card = board.wasteCard
+                srcRect = board.wasteRect
+            }
+            Kind.FOUNDATION_TO_TABLEAU -> {
+                val f = board.findFoundationIndex(Suit.entries[m.src])
+                card = board.foundations[f]
+                srcRect = board.foundationRects[f]
             }
         }
+        val startX = card?.centerX ?: srcRect.centerX
+        val startY = card?.centerY ?: srcRect.centerY
+        val grab = startY - (card?.topY ?: srcRect.top)
 
-        // 6. Tap Stock pile to draw next card (or recycle waste)
-        if (board.hasStock || board.wasteCard != null) {
-            if (consecutiveStockTaps >= 28) {
-                return BotMove.Stuck("Đã xoay hết bộ bài mà không còn nước đi")
-            }
-            consecutiveStockTaps++
-            return BotMove.Tap(
-                x = board.stockRect.centerX,
-                y = board.stockRect.centerY,
-                description = "Rút bài (${consecutiveStockTaps})",
-                signature = "STOCK"
+        if (m.kind == Kind.TABLEAU_TO_FOUNDATION || m.kind == Kind.WASTE_TO_FOUNDATION) {
+            val f = board.findFoundationIndex(Suit.entries[m.dst])
+            val r = board.foundationRects[f]
+            return BotMove.Drag(
+                startX, startY, r.centerX, r.top + grab, "$name → Foundation ${f + 1}", sig,
+                preferTap = !tapUnreliable && attempt % 2 == 0, attempt = attempt
             )
         }
-
-        return BotMove.Stuck("Không tìm thấy nước đi hợp lệ")
+        val dst = board.columns[m.dst]
+        val target = dst.topCard
+        // Line the dragged card up with the place where it will lie
+        val endY = (target?.let { it.topY + dst.emptyRect.width * 0.25f } ?: dst.emptyRect.top) + grab
+        val where = target?.let { "${it.shortLabel()} (C${m.dst + 1})" } ?: "Trống (C${m.dst + 1})"
+        return BotMove.Drag(startX, startY, dst.emptyRect.centerX, endY, "$name → $where", sig, attempt = attempt)
     }
 
-    private fun isSafeFoundationMove(card: DetectedCard, board: BoardState): Boolean {
-        if (card.rank <= 2) return true
-        val oppSuits = if (card.suit.isRed) {
-            listOf(Suit.SPADES, Suit.CLUBS)
-        } else {
-            listOf(Suit.HEARTS, Suit.DIAMONDS)
+    private fun draw(board: BoardState, wanted: Int?): BotMove {
+        if (!board.hasStock && board.wasteCard == null) return BotMove.Stuck("Không còn nước đi hợp lệ")
+        if (stockFails >= 6) return BotMove.Stuck("Bấm rút bài nhưng game không phản hồi")
+        if ((cycleDone && wanted == null) || drawsSinceProgress >= MAX_DRAWS) {
+            return BotMove.Stuck("Đã xoay hết bộ bài mà không còn nước đi")
         }
-        val minOpp = oppSuits.minOf { board.foundationRankFor(it) }
-        return minOpp >= card.rank - 1
+        drawsSinceProgress++
+        lastMoveSig = STOCK
+        val why = wanted?.let { "tìm ${label(it)}" } ?: "$drawsSinceProgress"
+        return BotMove.Tap(board.stockRect.centerX, board.stockRect.centerY, "Rút bài ($why)", STOCK)
     }
 
-    private fun isRecent(sig: String): Boolean = recentMoves.contains(sig)
+    private fun signature(m: Move): String = when (m.kind) {
+        Kind.TABLEAU_TO_FOUNDATION -> "T${m.src}->F${m.dst}:${label(m.card)}"
+        Kind.WASTE_TO_FOUNDATION -> "W->F${m.dst}:${label(m.card)}"
+        Kind.TABLEAU -> "T${m.src}->T${m.dst}:${label(m.card)}"
+        Kind.WASTE_TO_TABLEAU -> "W->T${m.dst}:${label(m.card)}"
+        Kind.FOUNDATION_TO_TABLEAU -> "F${m.src}->T${m.dst}:${label(m.card)}"
+    }
 
-    private fun recordMove(move: BotMove.Drag, resetStock: Boolean): BotMove {
-        recentMoves.addLast(move.signature)
-        if (recentMoves.size > 12) recentMoves.removeFirst()
-        if (resetStock) consecutiveStockTaps = 0
-        return move
+    private fun id(c: DetectedCard) = c.suit.ordinal * 13 + c.rank - 1
+    private fun suit(card: Int) = card / 13
+    private fun rank(card: Int) = card % 13 + 1
+    private fun label(card: Int) = DetectedCard(rank(card), Suit.entries[suit(card)], 0f, 0f, 0f, 0f).shortLabel()
+
+    private companion object {
+        const val STOCK = "STOCK"
+        const val MAX_ATTEMPTS = 4
+        const val MAX_DRAWS = 80
+        const val MAX_DEPTH = 6
+        const val MAX_NODES = 500
+        val RED = Suit.entries.filter { it.isRed }.map { it.ordinal }
+        val BLACK = Suit.entries.filter { !it.isRed }.map { it.ordinal }
     }
 }

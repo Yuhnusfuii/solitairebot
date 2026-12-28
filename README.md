@@ -21,5 +21,8 @@ Bot tự động chơi game **Klondike Solitaire** trên Android (không cần r
 - **0.5x / 1x / 2x**: Đổi tốc độ thao tác.
 - **✕**: Đóng bảng nổi.
 
+## Khi đang quay màn hình
+Android chỉ cho một ứng dụng chụp màn hình tại một thời điểm, nên trình quay màn hình sẽ ngắt quyền chụp của bot. Từ v1.4.0 (Android 11 trở lên) bot tự chuyển sang chụp qua **Trợ năng** và chơi tiếp. Nếu bot báo *Mất quyền chụp màn hình*, hãy tắt rồi bật lại Trợ năng cho Solitaire Bot.
+
 ## Tự động cập nhật
 Ứng dụng tự kiểm tra bản phát hành mới trên `https://github.com/Yuhnusfuii/solitairebot/releases/latest` mỗi khi mở app (hoặc khi bấm **🔄 Kiểm tra cập nhật**).

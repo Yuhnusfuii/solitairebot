@@ -1,806 +1,422 @@
 package com.yuhnusfuii.solitairebot.engine
 
-import android.graphics.Bitmap
-import android.graphics.Canvas
-import android.graphics.Color
-import android.graphics.Paint
-import android.graphics.Rect
-import android.graphics.Typeface
 import com.yuhnusfuii.solitairebot.model.BoardState
 import com.yuhnusfuii.solitairebot.model.DetectedCard
 import com.yuhnusfuii.solitairebot.model.PileRect
 import com.yuhnusfuii.solitairebot.model.Suit
 import com.yuhnusfuii.solitairebot.model.TableauColumn
 import kotlin.math.abs
+import kotlin.math.ln
 import kotlin.math.max
-import kotlin.math.min
 import kotlin.math.sqrt
 
 /**
- * High-speed pure-Kotlin recognizer tuned for the green-felt / purple-back Klondike Solitaire UI.
- * Uses color segmentation + normalized glyph template matching (rendered at runtime with bold
- * geometric sans-serif font) + structural suit classification.
+ * Reads the green-felt / purple-back Klondike board.
+ *
+ * Every face-up card is located by its header (small rank on the left, small suit on the right at
+ * the same height, same ink colour). Glyphs are compared with masks cut from the game itself, and a
+ * face-up run is read as a whole: it must descend by one and alternate colours, so one blurry glyph
+ * is corrected by its neighbours. Anything inconsistent marks the board [BoardState.unreadable]
+ * instead of being silently dropped.
  */
 class CardRecognizer {
 
-    private val rankW = 16
-    private val rankH = 22
-    private val suitSize = 18
+    // Normalized layout calibrated on the real game (1080x2400 and 900x2000 give the same values)
+    private val colLeftNorm = floatArrayOf(0.0250f, 0.1625f, 0.3000f, 0.4375f, 0.5755f, 0.7135f, 0.8515f)
+    private val cardWidthNorm = 0.1240f
+    private val topRowTopNorm = 0.1950f
+    private val topRowBottomNorm = 0.2800f
+    private val tableauTopNorm = 0.3080f
+    private val tableauLimitNorm = 0.80f
 
-    private val rankTemplates: Map<Int, FloatArray> by lazy { buildRankTemplates() }
-    private val suitTemplates: Map<Suit, FloatArray> by lazy { buildSuitTemplates() }
+    private class Header(val top: Int, val inkTop: Int, val inkBottom: Int, val isRed: Boolean)
+    private class Mask(val w: Int, val h: Int, val on: BooleanArray)
+    private class SuitGuess(val suit: Suit, val margin: Float)
+    private class PileRead(val cards: List<DetectedCard>, val ok: Boolean)
 
-    // Calibrated normalized layout from 900x2000 reference screenshot
-    private val defaultColLeftNorm = floatArrayOf(
-        0.0278f, 0.1633f, 0.3000f, 0.4378f, 0.5767f, 0.7144f, 0.8522f
-    )
-    private val defaultColWidthNorm = 0.1233f
-    private val defaultTopRowTopNorm = 0.1975f
-    private val defaultTopRowBottomNorm = 0.2775f
-    private val defaultTableauTopNorm = 0.3080f
+    fun recognize(img: PixelImage): BoardState {
+        val w = img.width
+        val h = img.height
+        val cw = w * cardWidthNorm
+        val cardH = cw * 1.53f
+        val tableauTop = h * tableauTopNorm
+        val rowTop = h * topRowTopNorm
+        val rowBottom = h * topRowBottomNorm
 
-    fun recognize(bitmap: Bitmap): BoardState {
-        val w = bitmap.width
-        val h = bitmap.height
+        val colRects = colLeftNorm.map { PileRect(w * it, tableauTop, w * it + cw, tableauTop + cardH) }
+        val foundationRects = (0 until 4).map { PileRect(colRects[it].left, rowTop, colRects[it].right, rowBottom) }
+        val wasteRect = PileRect(colRects[4].left, rowTop, colRects[5].right, rowBottom)
+        val stockRect = PileRect(colRects[6].left, rowTop, colRects[6].right, rowBottom)
 
-        // Quick check: is this actually the green felt game screen?
-        val isGame = checkIsGameScreen(bitmap, w, h)
-
-        val colWidth = w * defaultColWidthNorm
-        val cardHeight = colWidth * 1.53f
-        val topRowTop = h * defaultTopRowTopNorm
-        val topRowBottom = h * defaultTopRowBottomNorm
-        val tableauTop = h * defaultTableauTopNorm
-
-        val colRects = (0 until 7).map { i ->
-            val left = w * defaultColLeftNorm[i]
-            PileRect(left, tableauTop, left + colWidth, tableauTop + cardHeight)
-        }
-
-        // Top row rects
-        val foundationRects = (0 until 4).map { i ->
-            val left = colRects[i].left
-            PileRect(left, topRowTop, left + colWidth, topRowBottom)
-        }
-        val wasteRect = PileRect(
-            left = colRects[4].left,
-            top = topRowTop,
-            right = colRects[5].right,
-            bottom = topRowBottom
-        )
-        val stockRect = PileRect(
-            left = colRects[6].left,
-            top = topRowTop,
-            right = colRects[6].right,
-            bottom = topRowBottom
-        )
-
-        if (!isGame) {
+        if (!isGameScreen(img, colRects)) {
             return BoardState(
-                foundations = List(4) { null },
-                foundationRects = foundationRects,
-                wasteCard = null,
-                wasteRect = wasteRect,
-                hasStock = false,
-                stockRect = stockRect,
-                columns = (0 until 7).map { i -> TableauColumn(i, 0, emptyList(), colRects[i]) },
-                screenWidth = w,
-                screenHeight = h,
-                isGameScreen = false
+                List(4) { null }, foundationRects, null, wasteRect, false, stockRect,
+                colRects.mapIndexed { i, r -> TableauColumn(i, 0, emptyList(), r) },
+                w, h, isGameScreen = false
             )
         }
 
-        val foundations = foundationRects.map { rect -> recognizeCardInRect(bitmap, rect, useHeaderOnly = false) }
-        val wasteCard = recognizeWasteCard(bitmap, wasteRect, colWidth)
-        val hasStock = hasPurpleCardBack(bitmap, stockRect)
-
-        val columns = (0 until 7).map { i ->
-            recognizeTableauColumn(bitmap, i, colRects[i], cardHeight, h)
+        var readable = true
+        val foundations = foundationRects.map { r ->
+            val read = readTopRowCard(img, r.left, cw, rowTop, rowBottom)
+            readable = readable && read.ok
+            read.cards.lastOrNull()
         }
 
-        return BoardState(
-            foundations = foundations,
-            foundationRects = foundationRects,
-            wasteCard = wasteCard,
-            wasteRect = wasteRect,
-            hasStock = hasStock,
-            stockRect = stockRect,
-            columns = columns,
-            screenWidth = w,
-            screenHeight = h,
-            isGameScreen = true
+        val waste = readWaste(img, wasteRect, cw)
+        readable = readable && waste.ok
+
+        val columns = colRects.mapIndexed { i, r ->
+            val (column, ok) = readColumn(img, i, r, cw, cardH)
+            readable = readable && ok
+            column
+        }
+
+        val board = BoardState(
+            foundations, foundationRects, waste.cards.lastOrNull(), wasteRect,
+            purpleRatio(img, stockRect) > 0.30f, stockRect, columns, w, h
         )
+        return board.copy(unreadable = !readable || hasDuplicates(board))
     }
 
-    private fun checkIsGameScreen(bitmap: Bitmap, w: Int, h: Int): Boolean {
-        var greenHits = 0
-        val samples = listOf(
-            0.50f to 0.62f,
-            0.25f to 0.65f,
-            0.75f to 0.65f,
-            0.50f to 0.78f,
-            0.15f to 0.52f,
-            0.85f to 0.52f,
-            0.50f to 0.14f
-        )
-        for ((nx, ny) in samples) {
-            val c = bitmap.getPixel((w * nx).toInt().coerceIn(0, w - 1), (h * ny).toInt().coerceIn(0, h - 1))
-            if (isGreenFelt(c)) greenHits++
-        }
-        return greenHits >= 4
-    }
-
-    private fun recognizeWasteCard(bitmap: Bitmap, wasteRect: PileRect, cardWidth: Float): DetectedCard? {
-        // Waste pile may show 1 or up to 3 fanned cards horizontally; pick the rightmost white card face.
-        val yMid = wasteRect.centerY.toInt().coerceIn(0, bitmap.height - 1)
-        val xStart = wasteRect.left.toInt().coerceIn(0, bitmap.width - 1)
-        val xEnd = wasteRect.right.toInt().coerceIn(0, bitmap.width - 1)
-
-        var lastWhiteX = -1
-        for (x in xEnd downTo xStart) {
-            val c = bitmap.getPixel(x, yMid)
-            if (isCardFace(c)) {
-                lastWhiteX = x
-                break
-            }
-        }
-        if (lastWhiteX < 0) return null
-
-        val rightEdge = lastWhiteX.toFloat()
-        val leftEdge = (rightEdge - cardWidth * 0.92f).coerceAtLeast(wasteRect.left)
-        if (rightEdge - leftEdge < cardWidth * 0.4f) return null
-
-        val singleRect = PileRect(leftEdge, wasteRect.top, rightEdge, wasteRect.bottom)
-        return recognizeCardInRect(bitmap, singleRect, useHeaderOnly = false)
-    }
-
-    private fun recognizeTableauColumn(
-        bitmap: Bitmap,
-        colIndex: Int,
-        baseRect: PileRect,
-        cardHeight: Float,
-        screenH: Int
-    ): TableauColumn {
-        val left = baseRect.left.toInt().coerceIn(0, bitmap.width - 1)
-        val right = baseRect.right.toInt().coerceIn(0, bitmap.width - 1)
-        val cw = (right - left).coerceAtLeast(1)
-        val top = baseRect.top.toInt().coerceIn(0, bitmap.height - 1)
-        val scanBottom = (screenH * 0.86f).toInt().coerceIn(top + 10, bitmap.height - 1)
-        val probeLeft = (left + cw * 0.12f).toInt().coerceIn(left, right)
-        val probeRight = (right - cw * 0.12f).toInt().coerceIn(probeLeft, right)
-
-        // Step 1: Count distinct purple face-down card bands from tableau top down to first real face-up card
-        var hiddenBands = 0
-        var prevPurple = false
-        var purpleRun = 0
-        var firstFaceTop = -1
-        var whiteRunAfterPurple = 0
-
-        var y = top
-        while (y < scanBottom) {
-            var whiteCount = 0
-            var purpleCount = 0
-            var total = 0
-            var x = probeLeft
-            while (x <= probeRight) {
-                val p = bitmap.getPixel(x, y)
-                if (isCardFace(p)) whiteCount++
-                else if (isPurpleBack(p)) purpleCount++
+    /** The narrow felt gutters between columns are visible on every board, however long the columns are. */
+    private fun isGameScreen(img: PixelImage, cols: List<PileRect>): Boolean {
+        var green = 0
+        var total = 0
+        for (i in 0 until 6) {
+            val x = ((cols[i].right + cols[i + 1].left) / 2f).toInt()
+            for (step in 0..8) {
+                if (isFelt(img[x, (img.height * (0.32f + step * 0.05f)).toInt()])) green++
                 total++
-                x += 4
             }
-            val purpleRatio = if (total > 0) purpleCount.toFloat() / total else 0f
-            val whiteRatio = if (total > 0) whiteCount.toFloat() / total else 0f
+        }
+        return green >= total * 0.8f
+    }
 
-            if (purpleRatio > 0.45f) {
-                purpleRun += 2
-                whiteRunAfterPurple = 0
-                if (!prevPurple && purpleRun >= 8) {
-                    hiddenBands++
-                    prevPurple = true
-                }
-            } else {
-                purpleRun = 0
-                prevPurple = false
-                if (whiteRatio > 0.55f) {
-                    whiteRunAfterPurple += 2
-                    // A real face-up card has a tall white face band (NOT a 4px border between purple backs)
-                    if (whiteRunAfterPurple >= 18) {
-                        firstFaceTop = y - whiteRunAfterPurple + 2
-                        break
-                    }
+    private fun hasDuplicates(board: BoardState): Boolean {
+        val seen = HashSet<Int>()
+        val shown = board.columns.flatMap { it.cards } + listOfNotNull(board.wasteCard)
+        for (c in shown) {
+            // Also impossible: a card still in play although its foundation already passed it
+            if (!seen.add(c.suit.ordinal * 13 + c.rank) || c.rank <= board.foundationRankFor(c.suit)) return true
+        }
+        val suits = board.foundations.mapNotNull { it?.suit }
+        return suits.size != suits.toSet().size
+    }
+
+    // ---- piles -------------------------------------------------------------------------------
+
+    private fun readTopRowCard(img: PixelImage, left: Float, cw: Float, top: Float, bottom: Float): PileRead {
+        if (faceRatio(img, left + cw * 0.1f, left + cw * 0.9f, top + cw * 0.1f, bottom - cw * 0.1f) < 0.35f) {
+            return PileRead(emptyList(), true)
+        }
+        val headers = findHeaders(img, left, cw, (top - cw * 0.12f).toInt(), (top + cw * 0.6f).toInt())
+        if (headers.isEmpty()) return PileRead(emptyList(), false)
+        val rect = PileRect(left, headers[0].top.toFloat(), left + cw, headers[0].top + cw * 1.53f)
+        return readRun(img, headers.take(1), rect, cw)
+    }
+
+    /** The playable waste card is the rightmost one; the cards fanned beneath it stick out to the left. */
+    private fun readWaste(img: PixelImage, rect: PileRect, cw: Float): PileRead {
+        var x = (rect.right + cw * 0.06f).toInt()
+        val minX = (rect.left + cw * 0.6f).toInt()
+        while (x > minX && faceRatio(img, x.toFloat(), x + 1f, rect.top + cw * 0.15f, rect.bottom - cw * 0.15f) < 0.6f) x--
+        if (x <= minX) return PileRead(emptyList(), true)
+        return readTopRowCard(img, x + 1 - cw, cw, rect.top, rect.bottom)
+    }
+
+    private fun readColumn(img: PixelImage, index: Int, rect: PileRect, cw: Float, cardH: Float): Pair<TableauColumn, Boolean> {
+        val limit = (img.height * tableauLimitNorm).toInt()
+        val headers = findHeaders(img, rect.left, cw, (rect.top - cw * 0.12f).toInt(), limit)
+        val hiddenEnd = headers.firstOrNull()?.top ?: (rect.top + cw * 1.6f + cardH).toInt()
+        val hidden = countHidden(img, rect, cw, hiddenEnd)
+        if (headers.isEmpty()) {
+            val face = faceRatio(img, rect.left + cw * 0.1f, rect.right - cw * 0.1f, rect.top, rect.top + cw * 1.2f)
+            return TableauColumn(index, hidden, emptyList(), rect) to (hidden == 0 && face < 0.3f)
+        }
+        val read = readRun(img, headers, rect, cw)
+        // Without face-down cards the first card must sit exactly at the top of the column
+        val anchored = hidden > 0 || headers[0].top - rect.top < cw * 0.15f
+        return TableauColumn(index, hidden, read.cards, rect) to (read.ok && anchored)
+    }
+
+    private fun countHidden(img: PixelImage, rect: PileRect, cw: Float, end: Int): Int {
+        val minRun = max(4, (cw * 0.07f).toInt())
+        return listOf(0.38f, 0.5f, 0.62f).map { fx ->
+            val x = (rect.left + cw * fx).toInt()
+            var bands = 0
+            var run = 0
+            for (y in rect.top.toInt() until end) {
+                if (isPurpleBack(img[x, y])) {
+                    if (++run == minRun) bands++
                 } else {
-                    whiteRunAfterPurple = 0
+                    run = 0
                 }
             }
-            y += 2
-        }
-
-        if (firstFaceTop < 0) {
-            return TableauColumn(colIndex, hiddenBands, emptyList(), baseRect)
-        }
-
-        // Step 2: Walk downward from firstFaceTop to find the real bottom edge of the column
-        // (green felt below the last card)
-        var colBottom = (firstFaceTop + cardHeight.toInt()).coerceAtMost(scanBottom)
-        var lastWhiteY = firstFaceTop
-        var greenRun = 0
-        var ys = firstFaceTop
-        while (ys < scanBottom) {
-            var greenCount = 0
-            var whiteCount = 0
-            var total = 0
-            var x = probeLeft
-            while (x <= probeRight) {
-                val p = bitmap.getPixel(x, ys)
-                if (isGreenFelt(p)) greenCount++
-                else if (isCardFace(p)) whiteCount++
-                total++
-                x += 4
-            }
-            if (total > 0 && whiteCount.toFloat() / total > 0.40f) {
-                lastWhiteY = ys
-                greenRun = 0
-            } else if (total > 0 && greenCount.toFloat() / total > 0.70f) {
-                greenRun += 2
-                if (greenRun >= 10) {
-                    colBottom = max(lastWhiteY, firstFaceTop + (cardHeight * 0.65f).toInt())
-                    break
-                }
-            } else {
-                greenRun = 0
-            }
-            ys += 2
-        }
-
-        // Step 3: Find EVERY real card top Y inside [firstFaceTop .. colBottom]
-        // A real card header ALWAYS has:
-        //   - A thin non-white rounded top border/shadow OR starts at firstFaceTop
-        //   - A valid mini-rank ink cluster on the top-left (x: 0.04..0.34*cw)
-        //   - A valid mini-suit ink cluster on the top-right (x: 0.64..0.96*cw)
-        //   - BOTH same color (both red or both black)
-        val minCardPitch = max(24, (cw * 0.30f).toInt())
-        val cardTops = mutableListOf<Int>()
-        cardTops.add(firstFaceTop)
-
-        var scanY = firstFaceTop + minCardPitch
-        val maxNextCardTop = colBottom - (cardHeight * 0.55f).toInt()
-        while (scanY <= maxNextCardTop) {
-            if (hasDualHeaderInk(bitmap, left, scanY, cw)) {
-                // Refine upward slightly to catch the top of the card face
-                var refined = scanY
-                var ry = scanY
-                while (ry > max(firstFaceTop + minCardPitch / 2, scanY - 12)) {
-                    val pLeft = bitmap.getPixel(probeLeft, ry)
-                    if (!isCardFace(pLeft)) {
-                        refined = ry + 1
-                        break
-                    }
-                    ry--
-                }
-                if (refined - cardTops.last() >= minCardPitch) {
-                    cardTops.add(refined)
-                    scanY = refined + minCardPitch
-                    continue
-                }
-            }
-            scanY += 4
-        }
-
-        // Step 4: Recognize each card in cardTops
-        val detectedCards = mutableListOf<DetectedCard>()
-        for (i in cardTops.indices) {
-            val cardTop = cardTops[i].toFloat()
-            val isBottomCard = (i == cardTops.lastIndex)
-            val cardBottom = if (isBottomCard) {
-                colBottom.toFloat()
-            } else {
-                cardTops[i + 1].toFloat()
-            }
-            val rect = PileRect(baseRect.left, cardTop, baseRect.right, cardBottom)
-            val card = recognizeCardInRect(bitmap, rect, useHeaderOnly = !isBottomCard)
-            if (card != null) {
-                detectedCards.add(card)
-            }
-        }
-
-        return TableauColumn(
-            index = colIndex,
-            hiddenCount = hiddenBands,
-            cards = detectedCards,
-            emptyRect = baseRect
-        )
+            bands
+        }.sorted()[1]
     }
 
-    /**
-     * Checks if a horizontal header band starting at [topY] contains BOTH a mini-rank
-     * on the left (0.04..0.34*cw) AND a mini-suit on the right (0.64..0.96*cw) of the SAME color.
-     * Rejects bottom halves of cards (below big center digits) and purple card borders.
-     */
-    private fun hasDualHeaderInk(bitmap: Bitmap, left: Int, topY: Int, cw: Int): Boolean {
-        val hBand = (cw * 0.30f).toInt().coerceAtLeast(20)
-        val y0 = (topY + 4).coerceIn(0, bitmap.height - 1)
-        val y1 = (topY + hBand).coerceIn(y0, bitmap.height - 1)
+    // ---- headers -----------------------------------------------------------------------------
 
-        var lRed = 0; var lBlack = 0
-        var rRed = 0; var rBlack = 0
-        val lx0 = (left + cw * 0.04f).toInt().coerceIn(0, bitmap.width - 1)
-        val lx1 = (left + cw * 0.34f).toInt().coerceIn(lx0, bitmap.width - 1)
-        val rx0 = (left + cw * 0.64f).toInt().coerceIn(0, bitmap.width - 1)
-        val rx1 = (left + cw * 0.96f).toInt().coerceIn(rx0, bitmap.width - 1)
-
-        var y = y0
-        while (y <= y1) {
-            var x = lx0
-            while (x <= lx1) {
-                val p = bitmap.getPixel(x, y)
-                if (isRedInk(p)) lRed++ else if (isBlackInk(p)) lBlack++
-                x += 2
+    private fun findHeaders(img: PixelImage, left: Float, cw: Float, y0: Int, y1: Int): List<Header> {
+        val ranks = inkRuns(img, (left + cw * 0.04f).toInt(), (left + cw * 0.36f).toInt(), y0, y1, cw)
+        val suits = inkRuns(img, (left + cw * 0.64f).toInt(), (left + cw * 0.96f).toInt(), y0, y1, cw)
+        val out = mutableListOf<Header>()
+        for (s in suits) {
+            val r = ranks.firstOrNull { abs(it.first - s.first) < cw * 0.07f && abs(it.last - s.last) < cw * 0.09f } ?: continue
+            // The middle of a header is blank card face
+            if (faceRatio(img, left + cw * 0.44f, left + cw * 0.6f, r.first.toFloat(), r.last + 1f) < 0.7f) continue
+            var red = 0
+            var black = 0
+            for (y in s) for (x in (left + cw * 0.64f).toInt()..(left + cw * 0.96f).toInt()) {
+                val p = img[x, y]
+                if (isRedInk(p)) red++ else if (isBlackInk(p)) black++
             }
-            x = rx0
-            while (x <= rx1) {
-                val p = bitmap.getPixel(x, y)
-                if (isRedInk(p)) rRed++ else if (isBlackInk(p)) rBlack++
-                x += 2
-            }
-            y += 2
+            out += Header((r.first - cw * 0.1f).toInt(), minOf(r.first, s.first), max(r.last, s.last), red > black)
         }
-
-        // Also reject if the top edge itself is purple (still in face-down stack)
-        val midX = (left + cw / 2).coerceIn(0, bitmap.width - 1)
-        if (isPurpleBack(bitmap.getPixel(midX, y0))) return false
-
-        val bothRed = lRed >= 6 && rRed >= 6 && lRed > lBlack * 2 && rRed > rBlack * 2
-        val bothBlack = lBlack >= 6 && rBlack >= 6 && lBlack > lRed * 2 && rBlack > rRed * 2
-        return bothRed || bothBlack
+        return out
     }
 
-    private fun recognizeCardInRect(
-        bitmap: Bitmap,
-        rect: PileRect,
-        useHeaderOnly: Boolean
-    ): DetectedCard? {
-        val left = rect.left.toInt().coerceIn(0, bitmap.width - 1)
-        val right = rect.right.toInt().coerceIn(0, bitmap.width - 1)
-        val top = rect.top.toInt().coerceIn(0, bitmap.height - 1)
-        val bottom = rect.bottom.toInt().coerceIn(top + 8, bitmap.height - 1)
-        val cw = right - left
-        val ch = bottom - top
-        if (cw < 30 || ch < 20) return null
-
-        // Verify this rect is actually a white card face
-        var faceSamples = 0
-        var totalSamples = 0
-        val syStep = max(2, ch / 6)
-        val sxStep = max(2, cw / 6)
-        var sy = top + 3
-        while (sy < bottom - 3) {
-            var sx = left + 3
-            while (sx < right - 3) {
-                if (isCardFace(bitmap.getPixel(sx, sy))) faceSamples++
-                totalSamples++
-                sx += sxStep
+    /** Vertical extents of ink clusters whose height fits a small header glyph. */
+    private fun inkRuns(img: PixelImage, x0: Int, x1: Int, y0: Int, y1: Int, cw: Float): List<IntRange> {
+        val out = mutableListOf<IntRange>()
+        var start = -1
+        var last = -1
+        for (y in y0..y1 + 3) {
+            var ink = 0
+            if (y <= y1) for (x in x0..x1) {
+                val p = img[x, y]
+                if (isRedInk(p) || isBlackInk(p)) ink++
             }
-            sy += syStep
-        }
-        if (totalSamples == 0 || faceSamples.toFloat() / totalSamples < 0.35f) return null
-
-        // Determine ink color (Red vs Black) by scanning ink pixels inside the card
-        var redPx = 0
-        var blackPx = 0
-        val scanH = if (useHeaderOnly) min(ch, (cw * 0.35f).toInt()) else ch
-        var y = top + 4
-        while (y < min(bottom - 4, top + scanH)) {
-            var x = left + 4
-            while (x < right - 4) {
-                val p = bitmap.getPixel(x, y)
-                if (isRedInk(p)) redPx++
-                else if (isBlackInk(p)) blackPx++
-                x += 2
+            if (ink >= 2) {
+                if (start < 0) start = y
+                last = y
+            } else if (start >= 0 && y - last > 2) {
+                val height = last - start + 1
+                if (height >= cw * 0.13f && height <= cw * 0.30f) out += start..last
+                start = -1
             }
-            y += 2
         }
-        if (redPx + blackPx < 8) return null
-        val isRed = redPx > blackPx
-
-        // Detect Suit from top-right corner of card header (matches this game's layout cleanly)
-        val suitLeft = left + (cw * 0.64f).toInt()
-        val suitRight = right - (cw * 0.03f).toInt()
-        val suitTop = top + 3
-        val suitBottom = min(bottom - 2, top + (cw * 0.34f).toInt())
-        val suit = classifySuit(bitmap, suitLeft, suitTop, suitRight, suitBottom, isRed)
-
-        // Detect Rank:
-        // If bottom (full) card, use the large centered rank for ultra-high accuracy!
-        // If header-only (stacked card), use the top-left mini rank.
-        val (rank, conf) = if (!useHeaderOnly && ch > cw * 0.85f) {
-            val rLeft = left + (cw * 0.14f).toInt()
-            val rRight = right - (cw * 0.10f).toInt()
-            val rTop = top + (ch * 0.25f).toInt()
-            val rBottom = bottom - (ch * 0.18f).toInt()
-            classifyRank(bitmap, rLeft, rTop, rRight, rBottom, isRed)
-        } else {
-            val rLeft = left + (cw * 0.04f).toInt()
-            val rRight = left + (cw * 0.38f).toInt()
-            val rTop = top + 2
-            val rBottom = min(bottom - 1, top + (cw * 0.34f).toInt())
-            classifyRank(bitmap, rLeft, rTop, rRight, rBottom, isRed)
-        }
-
-        if (rank == 0) return null
-
-        return DetectedCard(
-            rank = rank,
-            suit = suit,
-            centerX = rect.centerX,
-            centerY = if (useHeaderOnly) rect.top + cw * 0.18f else rect.centerY,
-            topY = rect.top,
-            bottomY = rect.bottom,
-            confidence = conf
-        )
+        return out
     }
 
-    private fun extractTightBinaryMask(
-        bitmap: Bitmap,
-        left: Int,
-        top: Int,
-        right: Int,
-        bottom: Int,
-        isRed: Boolean
-    ): Pair<Array<BooleanArray>, Pair<Int, Int>>? {
-        val x0 = left.coerceIn(0, bitmap.width - 1)
-        val x1 = right.coerceIn(x0 + 1, bitmap.width - 1)
-        val y0 = top.coerceIn(0, bitmap.height - 1)
-        val y1 = bottom.coerceIn(y0 + 1, bitmap.height - 1)
+    // ---- glyphs ------------------------------------------------------------------------------
 
-        var minX = x1
-        var maxX = x0
-        var minY = y1
-        var maxY = y0
-        var count = 0
+    private fun readRun(img: PixelImage, headers: List<Header>, rect: PileRect, cw: Float): PileRead {
+        val scores = headers.mapIndexed { i, hd -> rankScores(img, hd, rect.left, cw, full = i == headers.lastIndex) }
+        val n = headers.size
 
-        for (y in y0..y1) {
-            for (x in x0..x1) {
-                val p = bitmap.getPixel(x, y)
-                val ink = if (isRed) isRedInk(p) else isBlackInk(p)
-                if (ink) {
-                    if (x < minX) minX = x
-                    if (x > maxX) maxX = x
-                    if (y < minY) minY = y
-                    if (y > maxY) maxY = y
-                    count++
-                }
+        var bestBase = 0
+        var bestMean = -1f
+        for (base in n..13) {
+            var sum = 0f
+            for (i in 0 until n) sum += scores[i][base - i]
+            if (sum / n > bestMean) {
+                bestMean = sum / n
+                bestBase = base
             }
         }
-        if (count < 6 || maxX <= minX || maxY <= minY) return null
+        if (bestBase == 0) return PileRead(emptyList(), false)
 
-        val bw = maxX - minX + 1
-        val bh = maxY - minY + 1
-        val mask = Array(bh) { y ->
-            BooleanArray(bw) { x ->
-                val p = bitmap.getPixel(minX + x, minY + y)
-                if (isRed) isRedInk(p) else isBlackInk(p)
-            }
-        }
-        return mask to (bw to bh)
-    }
-
-    private fun classifySuit(
-        bitmap: Bitmap,
-        left: Int,
-        top: Int,
-        right: Int,
-        bottom: Int,
-        isRed: Boolean
-    ): Suit {
-        val extracted = extractTightBinaryMask(bitmap, left, top, right, bottom, isRed)
-            ?: return if (isRed) Suit.HEARTS else Suit.SPADES
-
-        val (mask, dims) = extracted
-        val (bw, bh) = dims
-        val vec = resampleMask(mask, bw, bh, suitSize, suitSize)
-
-        val candidates = if (isRed) listOf(Suit.HEARTS, Suit.DIAMONDS) else listOf(Suit.SPADES, Suit.CLUBS)
-        val aspect = bw.toFloat() / max(1, bh).toFloat()
-
-        // Fast, rock-solid geometric classification for Red suits:
-        // Hearts are wider than tall (aspect ~1.10-1.22) with wide top lobes & center dip.
-        // Diamonds are taller than wide (aspect ~0.72-0.85) with a sharp pointed top.
-        if (isRed) {
-            val topWidth = rowWidthRatio(mask, bw, (bh * 0.15f).toInt().coerceIn(0, bh - 1))
-            val midWidth = rowWidthRatio(mask, bw, (bh * 0.50f).toInt().coerceIn(0, bh - 1))
-            val dip = topCenterDipRatio(mask, bw, bh)
-            val heartScore = (aspect - 0.94f) * 2.5f + (topWidth - midWidth * 0.55f) * 1.2f + dip * 0.8f
-            return if (heartScore >= 0f) Suit.HEARTS else Suit.DIAMONDS
-        }
-
-        // For Black suits: combine ZNCC template similarity + top lobe width ratio
-        var bestSuit = candidates.first()
-        var bestScore = -10f
-        val topWidth = rowWidthRatio(mask, bw, (bh * 0.16f).toInt().coerceIn(0, bh - 1))
-        val midWidth = rowWidthRatio(mask, bw, (bh * 0.56f).toInt().coerceIn(0, bh - 1))
-        val topToMid = topWidth / max(0.05f, midWidth)
-
-        for (suit in candidates) {
-            val tmpl = suitTemplates[suit] ?: continue
-            var score = znccSimilarity(vec, tmpl)
-            if (suit == Suit.CLUBS && topToMid > 0.44f) score += 0.25f
-            if (suit == Suit.SPADES && topToMid <= 0.44f) score += 0.25f
-            if (score > bestScore) {
-                bestScore = score
-                bestSuit = suit
-            }
-        }
-        return bestSuit
-    }
-
-    private fun classifyRank(
-        bitmap: Bitmap,
-        left: Int,
-        top: Int,
-        right: Int,
-        bottom: Int,
-        isRed: Boolean
-    ): Pair<Int, Float> {
-        val extracted = extractTightBinaryMask(bitmap, left, top, right, bottom, isRed)
-            ?: return 0 to 0f
-
-        val (mask, dims) = extracted
-        val (bw, bh) = dims
-
-        // "10" is the ONLY rank made of two separate horizontal ink blobs ('1' and '0')
-        if (hasVerticalSplitGap(mask, bw, bh)) {
-            return 10 to 0.95f
-        }
-
-        val vec = resampleMask(mask, bw, bh, rankW, rankH)
-
-        var bestRank = 0
-        var bestScore = -10f
-        for ((rank, tmpl) in rankTemplates) {
-            if (rank == 10) continue // already checked above via vertical split gap
-            val score = znccSimilarity(vec, tmpl)
-            if (score > bestScore) {
-                bestScore = score
-                bestRank = rank
-            }
-        }
-        return if (bestScore >= 0.25f) bestRank to bestScore else 0 to bestScore
-    }
-
-    /** Returns true if the glyph mask has a clean vertical white gap separating '1' and '0'. */
-    private fun hasVerticalSplitGap(mask: Array<BooleanArray>, bw: Int, bh: Int): Boolean {
-        if (bw < bh * 0.72f) return false
-        val xStart = (bw * 0.20f).toInt()
-        val xEnd = (bw * 0.58f).toInt()
-        for (x in xStart..xEnd) {
-            var anyInk = false
-            for (y in 0 until bh) {
-                if (mask[y][x]) {
-                    anyInk = true
-                    break
-                }
-            }
-            if (!anyInk) {
-                // Ensure there is ink on BOTH sides of the gap
-                val leftHas = (0 until x).any { lx -> (0 until bh).any { y -> mask[y][lx] } }
-                val rightHas = (x + 1 until bw).any { rx -> (0 until bh).any { y -> mask[y][rx] } }
-                if (leftHas && rightHas) return true
-            }
-        }
-        return false
-    }
-
-    private fun topCenterDipRatio(mask: Array<BooleanArray>, bw: Int, bh: Int): Float {
-        val midX = bw / 2
-        val leftX = (bw * 0.25f).toInt().coerceIn(0, bw - 1)
-        val rightX = (bw * 0.75f).toInt().coerceIn(0, bw - 1)
-        val checkH = max(2, bh / 4)
-
-        var centerInk = 0
-        var sideInk = 0
-        for (y in 0 until checkH) {
-            if (mask[y][midX]) centerInk++
-            if (mask[y][leftX]) sideInk++
-            if (mask[y][rightX]) sideInk++
-        }
-        // Hearts have more ink on the left/right lobes than directly at top-center
-        return ((sideInk / 2f) - centerInk) / checkH.toFloat()
-    }
-
-    private fun rowWidthRatio(mask: Array<BooleanArray>, bw: Int, row: Int): Float {
-        var minX = bw
-        var maxX = -1
-        for (x in 0 until bw) {
-            if (mask[row][x]) {
-                if (x < minX) minX = x
-                if (x > maxX) maxX = x
-            }
-        }
-        return if (maxX >= minX) (maxX - minX + 1).toFloat() / bw.toFloat() else 0f
-    }
-
-    private fun resampleMask(
-        mask: Array<BooleanArray>,
-        bw: Int,
-        bh: Int,
-        outW: Int,
-        outH: Int
-    ): FloatArray {
-        val vec = FloatArray(outW * outH)
-        for (oy in 0 until outH) {
-            val yStart = (oy * bh) / outH
-            val yEnd = max(yStart + 1, ((oy + 1) * bh) / outH).coerceAtMost(bh)
-            for (ox in 0 until outW) {
-                val xStart = (ox * bw) / outW
-                val xEnd = max(xStart + 1, ((ox + 1) * bw) / outW).coerceAtMost(bw)
-                var sum = 0
-                var count = 0
-                for (y in yStart until yEnd) {
-                    for (x in xStart until xEnd) {
-                        if (mask[y][x]) sum++
-                        count++
-                    }
-                }
-                vec[oy * outW + ox] = if (count > 0) sum.toFloat() / count else 0f
-            }
-        }
-        return vec
-    }
-
-    /** Zero-mean Normalized Cross-Correlation (ZNCC): penalizes both missing and extra ink. */
-    private fun znccSimilarity(a: FloatArray, b: FloatArray): Float {
-        val n = a.size
-        if (n == 0) return 0f
-        var sumA = 0f
-        var sumB = 0f
+        var ok = bestMean >= 0.55f
         for (i in 0 until n) {
-            sumA += a[i]
-            sumB += b[i]
+            // A glyph that is clearly something else means a header was missed: do not guess
+            val own = (1..13).maxByOrNull { scores[i][it] } ?: 0
+            if (own != bestBase - i && scores[i][own] > 0.85f && scores[i][own] - scores[i][bestBase - i] > 0.2f) ok = false
+            if (i > 0 && headers[i].isRed == headers[i - 1].isRed) ok = false
         }
-        val meanA = sumA / n
-        val meanB = sumB / n
+
+        val cards = headers.mapIndexed { i, hd ->
+            val bottom = if (i == n - 1) hd.top + cw * 1.53f else headers[i + 1].top.toFloat()
+            val suit = classifySuit(img, hd, rect.left, cw)
+            if (suit.margin < 0.03f) ok = false
+            DetectedCard(
+                rank = bestBase - i,
+                suit = suit.suit,
+                centerX = rect.centerX,
+                centerY = if (i == n - 1) hd.top + cw * 0.76f else (hd.top + bottom) / 2f,
+                topY = hd.top.toFloat(),
+                bottomY = bottom,
+                confidence = scores[i][bestBase - i]
+            )
+        }
+        return PileRead(cards, ok)
+    }
+
+    /** Similarity per rank (index 1..13); a fully visible card also uses its large centre glyph. */
+    private fun rankScores(img: PixelImage, hd: Header, left: Float, cw: Float, full: Boolean): FloatArray {
+        val small = scoreRankMask(
+            extract(img, (left + cw * 0.03f).toInt(), hd.inkTop - 2, (left + cw * 0.42f).toInt(), hd.inkBottom + 2, hd.isRed)
+        )
+        if (!full) return small
+        val big = scoreRankMask(
+            extract(
+                img, (left + cw * 0.10f).toInt(), (hd.top + cw * 0.34f).toInt(),
+                (left + cw * 0.92f).toInt(), (hd.top + cw * 1.15f).toInt(), hd.isRed
+            )
+        )
+        // Court cards may show a picture instead of a letter: only trust a glyph-like centre
+        if (big.max() < 0.75f) return small
+        return FloatArray(14) { small[it] * 0.4f + big[it] * 0.6f }
+    }
+
+    private fun scoreRankMask(mask: Mask?): FloatArray {
+        val out = FloatArray(14)
+        if (mask == null) return out
+        val vec = resample(mask, GlyphTemplates.RANK_W, GlyphTemplates.RANK_H)
+        val aspect = mask.w.toFloat() / mask.h
+        for (t in GlyphTemplates.ranks) {
+            val s = zncc(vec, t.cells) - 0.3f * abs(ln(aspect / t.aspect))
+            if (s > out[t.label]) out[t.label] = s
+        }
+        // "10" is the only rank made of two glyphs side by side
+        if (hasGap(mask)) {
+            for (r in 1..13) if (r != 10) out[r] *= 0.5f
+            out[10] = max(out[10], 0.8f)
+        }
+        return out
+    }
+
+    private fun hasGap(m: Mask): Boolean {
+        if (m.w < m.h * 0.7f) return false
+        return ((m.w * 0.15f).toInt()..(m.w * 0.6f).toInt()).any { x -> (0 until m.h).none { y -> m.on[y * m.w + x] } }
+    }
+
+    private fun classifySuit(img: PixelImage, hd: Header, left: Float, cw: Float): SuitGuess {
+        val options = if (hd.isRed) listOf(Suit.HEARTS, Suit.DIAMONDS) else listOf(Suit.SPADES, Suit.CLUBS)
+        val mask = extract(img, (left + cw * 0.62f).toInt(), hd.inkTop - 2, (left + cw * 0.97f).toInt(), hd.inkBottom + 2, hd.isRed)
+            ?: return SuitGuess(options[0], 0f)
+        val vec = resample(mask, GlyphTemplates.SUIT_SIZE, GlyphTemplates.SUIT_SIZE)
+        val aspect = mask.w.toFloat() / mask.h
+        val scores = options.map { suit ->
+            GlyphTemplates.suits.filter { it.label == suit }
+                .maxOf { zncc(vec, it.cells) - 0.3f * abs(ln(aspect / it.aspect)) }
+        }
+        val best = if (scores[0] >= scores[1]) 0 else 1
+        return SuitGuess(options[best], abs(scores[0] - scores[1]))
+    }
+
+    /** Tight ink mask of the window, ignoring specks and fragments of neighbouring artwork. */
+    private fun extract(img: PixelImage, x0: Int, y0: Int, x1: Int, y1: Int, red: Boolean): Mask? {
+        val w = x1 - x0 + 1
+        val h = y1 - y0 + 1
+        if (w < 3 || h < 3) return null
+        val ink = BooleanArray(w * h) {
+            val p = img[x0 + it % w, y0 + it / w]
+            if (red) isRedInk(p) else isBlackInk(p)
+        }
+        val label = IntArray(w * h)
+        val sizes = mutableListOf(0)
+        val stack = IntArray(w * h)
+        for (s in ink.indices) {
+            if (!ink[s] || label[s] != 0) continue
+            val id = sizes.size
+            var sp = 0
+            var size = 0
+            stack[sp++] = s
+            label[s] = id
+            while (sp > 0) {
+                val c = stack[--sp]
+                size++
+                for (dy in -1..1) for (dx in -1..1) {
+                    val nx = c % w + dx
+                    val ny = c / w + dy
+                    if (nx < 0 || ny < 0 || nx >= w || ny >= h) continue
+                    val ni = ny * w + nx
+                    if (ink[ni] && label[ni] == 0) {
+                        label[ni] = id
+                        stack[sp++] = ni
+                    }
+                }
+            }
+            sizes += size
+        }
+        val keep = max(6, sizes.max() / 10)
+        var minX = w
+        var maxX = -1
+        var minY = h
+        var maxY = -1
+        for (i in label.indices) {
+            if (label[i] == 0 || sizes[label[i]] < keep) continue
+            minX = minOf(minX, i % w); maxX = max(maxX, i % w)
+            minY = minOf(minY, i / w); maxY = max(maxY, i / w)
+        }
+        if (maxX - minX < 2 || maxY - minY < 2) return null
+        val mw = maxX - minX + 1
+        val mh = maxY - minY + 1
+        return Mask(mw, mh, BooleanArray(mw * mh) {
+            val l = label[(minY + it / mw) * w + minX + it % mw]
+            l != 0 && sizes[l] >= keep
+        })
+    }
+
+    private fun resample(m: Mask, outW: Int, outH: Int): FloatArray = FloatArray(outW * outH) { i ->
+        val ox = i % outW
+        val oy = i / outW
+        val ys = oy * m.h / outH
+        val ye = max(ys + 1, (oy + 1) * m.h / outH)
+        val xs = ox * m.w / outW
+        val xe = max(xs + 1, (ox + 1) * m.w / outW)
+        var sum = 0
+        for (y in ys until ye) for (x in xs until xe) if (m.on[y * m.w + x]) sum++
+        sum.toFloat() / ((ye - ys) * (xe - xs))
+    }
+
+    /** Zero-mean normalized cross-correlation: penalizes both missing and extra ink. */
+    private fun zncc(a: FloatArray, b: FloatArray): Float {
+        val ma = a.average().toFloat()
+        val mb = b.average().toFloat()
         var num = 0f
         var da = 0f
         var db = 0f
-        for (i in 0 until n) {
-            val xa = a[i] - meanA
-            val xb = b[i] - meanB
+        for (i in a.indices) {
+            val xa = a[i] - ma
+            val xb = b[i] - mb
             num += xa * xb
             da += xa * xa
             db += xb * xb
         }
-        val denom = sqrt(da * db)
-        return if (denom > 1e-6f) num / denom else 0f
+        val d = sqrt(da * db)
+        return if (d > 1e-6f) num / d else 0f
     }
 
-    private fun hasPurpleCardBack(bitmap: Bitmap, rect: PileRect): Boolean {
-        val x0 = rect.left.toInt().coerceIn(0, bitmap.width - 1)
-        val x1 = rect.right.toInt().coerceIn(0, bitmap.width - 1)
-        val y0 = rect.top.toInt().coerceIn(0, bitmap.height - 1)
-        val y1 = rect.bottom.toInt().coerceIn(0, bitmap.height - 1)
+    // ---- colours -----------------------------------------------------------------------------
+
+    private inline fun ratio(img: PixelImage, x0: Float, x1: Float, y0: Float, y1: Float, test: (Int) -> Boolean): Float {
         var hits = 0
         var total = 0
-        var y = y0 + 10
-        while (y < y1 - 10) {
-            var x = x0 + 10
-            while (x < x1 - 10) {
-                if (isPurpleBack(bitmap.getPixel(x, y))) hits++
+        for (y in y0.toInt() until max(y0.toInt() + 1, y1.toInt()) step 2) {
+            for (x in x0.toInt() until max(x0.toInt() + 1, x1.toInt()) step 2) {
+                if (test(img[x, y])) hits++
                 total++
-                x += 8
-            }
-            y += 8
-        }
-        return total > 0 && hits.toFloat() / total > 0.30f
-    }
-
-    private fun isGreenFelt(pixel: Int): Boolean {
-        val r = Color.red(pixel)
-        val g = Color.green(pixel)
-        val b = Color.blue(pixel)
-        return g > 90 && g > r + 40 && g > b + 20
-    }
-
-    private fun isCardFace(pixel: Int): Boolean {
-        val r = Color.red(pixel)
-        val g = Color.green(pixel)
-        val b = Color.blue(pixel)
-        return r > 195 && g > 200 && b > 215 && abs(r - b) < 40
-    }
-
-    private fun isPurpleBack(pixel: Int): Boolean {
-        val r = Color.red(pixel)
-        val g = Color.green(pixel)
-        val b = Color.blue(pixel)
-        return b > 170 && b > g + 45 && r > 105 && r < 220 && g < 165
-    }
-
-    private fun isRedInk(pixel: Int): Boolean {
-        val r = Color.red(pixel)
-        val g = Color.green(pixel)
-        val b = Color.blue(pixel)
-        return r > 160 && (r - g) > 65 && (r - b) > 55
-    }
-
-    private fun isBlackInk(pixel: Int): Boolean {
-        val r = Color.red(pixel)
-        val g = Color.green(pixel)
-        val b = Color.blue(pixel)
-        return r < 115 && g < 120 && b < 160 && (r + g + b) < 350
-    }
-
-    private fun buildRankTemplates(): Map<Int, FloatArray> {
-        val labels = listOf(
-            1 to "A", 2 to "2", 3 to "3", 4 to "4", 5 to "5",
-            6 to "6", 7 to "7", 8 to "8", 9 to "9", 10 to "10",
-            11 to "J", 12 to "Q", 13 to "K"
-        )
-        val map = mutableMapOf<Int, FloatArray>()
-        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.BLACK
-            textSize = 54f
-            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
-            textAlign = Paint.Align.CENTER
-        }
-        for ((rank, label) in labels) {
-            map[rank] = renderTextTemplate(label, paint, rankW, rankH)
-        }
-        return map
-    }
-
-    private fun buildSuitTemplates(): Map<Suit, FloatArray> {
-        val map = mutableMapOf<Suit, FloatArray>()
-        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.BLACK
-            textSize = 46f
-            typeface = Typeface.DEFAULT_BOLD
-            textAlign = Paint.Align.CENTER
-        }
-        for (suit in Suit.entries) {
-            map[suit] = renderTextTemplate(suit.symbol, paint, suitSize, suitSize)
-        }
-        return map
-    }
-
-    private fun renderTextTemplate(text: String, paint: Paint, outW: Int, outH: Int): FloatArray {
-        val size = 80
-        val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(bmp)
-        canvas.drawColor(Color.WHITE)
-        val bounds = Rect()
-        paint.getTextBounds(text, 0, text.length, bounds)
-        val x = size / 2f
-        val y = size / 2f - bounds.exactCenterY()
-        canvas.drawText(text, x, y, paint)
-
-        // Tight crop
-        var minX = size
-        var maxX = 0
-        var minY = size
-        var maxY = 0
-        for (py in 0 until size) {
-            for (px in 0 until size) {
-                val lum = Color.red(bmp.getPixel(px, py))
-                if (lum < 200) {
-                    if (px < minX) minX = px
-                    if (px > maxX) maxX = px
-                    if (py < minY) minY = py
-                    if (py > maxY) maxY = py
-                }
             }
         }
-        if (maxX <= minX || maxY <= minY) {
-            bmp.recycle()
-            return FloatArray(outW * outH)
-        }
-        val bw = maxX - minX + 1
-        val bh = maxY - minY + 1
-        val mask = Array(bh) { py ->
-            BooleanArray(bw) { px ->
-                Color.red(bmp.getPixel(minX + px, minY + py)) < 200
-            }
-        }
-        bmp.recycle()
-        return resampleMask(mask, bw, bh, outW, outH)
+        return hits.toFloat() / total
     }
+
+    private fun faceRatio(img: PixelImage, x0: Float, x1: Float, y0: Float, y1: Float) =
+        ratio(img, x0, x1, y0, y1, ::isCardFace)
+
+    private fun purpleRatio(img: PixelImage, r: PileRect) =
+        ratio(img, r.left + 10, r.right - 10, r.top + 10, r.bottom - 10, ::isPurpleBack)
+
+    private fun red(p: Int) = (p shr 16) and 0xFF
+    private fun green(p: Int) = (p shr 8) and 0xFF
+    private fun blue(p: Int) = p and 0xFF
+
+    private fun isFelt(p: Int) = green(p) > 90 && green(p) > red(p) + 40 && green(p) > blue(p) + 20
+
+    private fun isCardFace(p: Int) =
+        red(p) > 190 && green(p) > 200 && blue(p) > 215 && abs(red(p) - blue(p)) < 60
+
+    private fun isPurpleBack(p: Int) =
+        blue(p) > 170 && blue(p) > green(p) + 45 && red(p) in 85..225 && green(p) < 175
+
+    private fun isRedInk(p: Int) = red(p) > 160 && red(p) - green(p) > 65 && red(p) - blue(p) > 55
+
+    // Never greener than blue: shadows on the felt are dark too
+    private fun isBlackInk(p: Int) =
+        red(p) < 115 && green(p) < 120 && blue(p) < 160 && red(p) + green(p) + blue(p) < 350 &&
+            green(p) <= blue(p) + 10
 }

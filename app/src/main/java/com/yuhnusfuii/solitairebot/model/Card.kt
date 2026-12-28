@@ -70,7 +70,9 @@ data class BoardState(
     val columns: List<TableauColumn>,
     val screenWidth: Int,
     val screenHeight: Int,
-    val isGameScreen: Boolean = true
+    val isGameScreen: Boolean = true,
+    /** Something on the board could not be read consistently (animation, overlay, misread glyph). */
+    val unreadable: Boolean = false
 ) {
     fun foundationRankFor(suit: Suit): Int {
         var best = 0
@@ -128,7 +130,11 @@ sealed class BotMove {
         val endX: Float,
         val endY: Float,
         val description: String,
-        val signature: String
+        val signature: String,
+        /** The game sends a tapped card to its foundation by itself, which is safer than dragging. */
+        val preferTap: Boolean = false,
+        /** 0 for the first try, higher when the same move did not register before. */
+        val attempt: Int = 0
     ) : BotMove()
 
     data class Wait(val reason: String) : BotMove()

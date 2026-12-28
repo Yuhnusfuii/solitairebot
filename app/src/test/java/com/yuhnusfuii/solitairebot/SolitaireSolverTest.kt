@@ -76,4 +76,40 @@ class SolitaireSolverTest {
         val move = SolitaireSolver().chooseNextMove(board)
         assertTrue(move is BotMove.GameWon)
     }
+
+    private fun aceBoard() = BoardState(
+        foundations = List(4) { null },
+        foundationRects = (0 until 4).map { dummyRect(it) },
+        wasteCard = null,
+        wasteRect = dummyRect(4),
+        hasStock = true,
+        stockRect = dummyRect(6),
+        columns = (0 until 7).map {
+            val cards = if (it == 0) listOf(DetectedCard(1, Suit.HEARTS, 50f, 400f, 350f, 450f)) else emptyList()
+            TableauColumn(it, 0, cards, dummyRect(it))
+        },
+        screenWidth = 900,
+        screenHeight = 2000
+    )
+
+    @Test
+    fun solver_retriesMoveThatDidNotRegister() {
+        // From the bug video: the ace sprang back and v1.3.0 then skipped it for the next 12 moves
+        val solver = SolitaireSolver()
+        val tries = List(4) { solver.chooseNextMove(aceBoard()) as BotMove.Drag }
+        assertTrue(tries.all { it.description.contains("A♥") })
+        assertEquals(listOf(0, 1, 2, 3), tries.map { it.attempt })
+        // Tap first, drag as the alternative
+        assertEquals(listOf(true, false, true, false), tries.map { it.preferTap })
+        // ...but it does not insist forever
+        assertTrue(solver.chooseNextMove(aceBoard()) is BotMove.Tap)
+    }
+
+    @Test
+    fun solver_playsOnlyLegalMovesAndWins() {
+        // KlondikeSim throws on any illegal move. Fixed deals, so the result is reproducible.
+        val rate = KlondikeSim.winRate(60, drawCount = 1) { SolitaireSolver()::chooseNextMove }
+        assertTrue("draw-1 win rate $rate", rate >= 0.5)
+        KlondikeSim.winRate(30, drawCount = 3) { SolitaireSolver()::chooseNextMove }
+    }
 }
